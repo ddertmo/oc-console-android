@@ -653,6 +653,18 @@ class _ConsolePageState extends State<ConsolePage> {
     return res;
   }
 
+  Future<http.Response> _authedPatch(Uri uri, String body) async {
+    await _ensureFreshToken();
+    var res = await http.patch(uri, headers: _headers(json: true), body: body);
+    if (res.statusCode == 401 &&
+        (_refreshToken?.isNotEmpty ?? false) &&
+        await _ensureFreshToken(force: true)) {
+      res =
+          await http.patch(uri, headers: _headers(json: true), body: body);
+    }
+    return res;
+  }
+
   Future<void> _disconnect() async {
     _timer?.cancel();
     await _clearConnection();
@@ -996,17 +1008,104 @@ class _ConsolePageState extends State<ConsolePage> {
     return 'https://raw.githubusercontent.com/$_slug/HEAD/$path';
   }
 
-  Future<void> _startNewChat() async {
+  Future<void> _renameCurrentIssue() async {
+    final current = _issueOptions
+        .firstWhere(
+          (o) => o.number == _issueNumber,
+          orElse: () => (number: _issueNumber, title: ''),
+        )
+        .title;
+    final controller = TextEditingController(text: current);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF0E1319),
-        title: const Text('Start a new chat?'),
-        content: const Text(
-          'A fresh conversation starts in a new GitHub issue.\n\n'
-          'Old chats stay saved on GitHub — this app will show only the '
-          'new chat. Your token and settings don’t change.',
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        title: const Text('Rename chat channel'),
+        content: TextField(
+          controller: controller,
+          autofocus: true,
+          decoration: const InputDecoration(
+            labelText: 'Channel name',
+            hintText: 'e.g. Sonora chat',
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Save name'),
+          ),
+        ],
+      ),
+    );
+    final name = controller.text.trim();
+    controller.dispose();
+    if (confirmed != true || name.isEmpty || !mounted || !_connected) return;
+    try {
+      final res = await _authedPatch(
+        Uri.parse('https://api.github.com/repos/$_slug/issues/$_issueNumber'),
+        jsonEncode({'title': name}),
+      );
+      if (res.statusCode != 200) {
+        _setStatus(
+          'Could not rename chat (${res.statusCode}): ${_errorMessage(res)}',
+          error: true,
+        );
+        return;
+      }
+      // Update the dropdown label locally so it shows immediately.
+      setState(() {
+        for (var i = 0; i < _issueOptions.length; i++) {
+          if (_issueOptions[i].number == _issueNumber) {
+            _issueOptions[i] = (number: _issueNumber, title: name);
+          }
+        }
+      });
+      _setStatus('Chat renamed to "$name".');
+    } catch (e) {
+      _setStatus('Could not rename chat: $e', error: true);
+    }
+  }
+
+  Future<void> _startNewChat() async {
+    // Pick a channel name first (defaults to the build repo project).
+    final defaultName = switch (_buildSlug) {
+      'ddertmo/sonora' => 'Sonora chat',
+      'ddertmo/oc-console-android' => 'OC Console Android chat',
+      _ => 'Chat',
+    };
+    final nameController = TextEditingController(text: defaultName);
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Start a new chat channel?'),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Pick a name — this becomes the chat title, like a channel. '
+              'You can rename it later in Menu → Console issue.',
+              style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: nameController,
+              decoration: const InputDecoration(
+                labelText: 'Chat name',
+                hintText: 'e.g. Sonora chat',
+              ),
+            ),
+            const SizedBox(height: 12),
+            const Text(
+              'Old chats stay saved on GitHub. This app will show only the new one.',
+              style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+            ),
+          ],
         ),
         actions: [
           TextButton(
@@ -1020,14 +1119,21 @@ class _ConsolePageState extends State<ConsolePage> {
         ],
       ),
     );
-    if (confirmed != true || !mounted || !_connected) return;
+    if (confirmed != true || !mounted || !_connected) {
+      nameController.dispose();
+      return;
+    }
+    final chatName = nameController.text.trim().isEmpty
+        ? defaultName
+        : nameController.text.trim();
+    nameController.dispose();
     try {
       final res = await _authedPost(
         Uri.parse('https://api.github.com/repos/$_slug/issues'),
         jsonEncode({
-          'title':
-              'OC Console chat ${DateTime.now().toLocal().toString().split('.').first}',
-          'body': 'Chat session started from the OC Console app.',
+          'title': chatName,
+          'body': 'Chat channel started from the OC Console app. '
+              'Build repo: $_buildSlug',
         }),
       );
       if (res.statusCode != 201) {
@@ -2444,7 +2550,7 @@ class _ConsolePageState extends State<ConsolePage> {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     const Text(
-                      'Console issue',
+                      'Console issue (chat channel)',
                       style: TextStyle(color: _muted, fontSize: 12),
                     ),
                     DropdownButton<int>(
@@ -2471,6 +2577,12 @@ class _ConsolePageState extends State<ConsolePage> {
                         setState(() {});
                         await _refreshReplies(manual: true);
                       },
+                    ),
+                    const SizedBox(height: 6),
+                    TextButton.icon(
+                      onPressed: _busy ? null : _renameCurrentIssue,
+                      icon: const Icon(Icons.edit_outlined, size: 16),
+                      label: const Text('Rename this chat channel'),
                     ),
                   ],
                 ),
