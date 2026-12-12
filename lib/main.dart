@@ -166,7 +166,11 @@ String? detectExplicitBuildRepo(String text) {
     caseSensitive: false,
   ).firstMatch(text);
   if (match == null) return null;
-  return '${match.group(1)}/${match.group(2)}';
+  // A sentence period after the slug ("Build repo: ddertmo/sonora.") must
+  // not become part of the repo name.
+  final repo = (match.group(2) ?? '').replaceAll(RegExp(r'[.\-]+$'), '');
+  if (repo.isEmpty) return null;
+  return '${match.group(1)}/$repo';
 }
 
 class _BuildInfo {
