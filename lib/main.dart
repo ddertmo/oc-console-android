@@ -148,6 +148,27 @@ class OcConsoleApp extends StatelessWidget {
   }
 }
 
+/// Extracts the ready-to-send task block the chat assistant appends when
+/// the user describes a bug/feature (see PREFERENCES.md in the console
+/// repo): text between `---TASK---` and `---END TASK---` markers.
+String? extractTaskPrompt(String body) {
+  final match = RegExp(r'---TASK---\s*([\s\S]*?)\s*---END TASK---')
+      .firstMatch(body);
+  final prompt = match?.group(1)?.trim();
+  return (prompt == null || prompt.isEmpty) ? null : prompt;
+}
+
+/// Finds an explicit `Build repo: owner/name` mention in free text.
+/// Returns the slug exactly as written, or null.
+String? detectExplicitBuildRepo(String text) {
+  final match = RegExp(
+    r'Build repo:\s*([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)',
+    caseSensitive: false,
+  ).firstMatch(text);
+  if (match == null) return null;
+  return '${match.group(1)}/${match.group(2)}';
+}
+
 class _BuildInfo {
   const _BuildInfo({required this.status, this.conclusion, this.url});
 
@@ -181,6 +202,9 @@ class _Reply {
       body.contains('[CHAT]') ||
       body.trimLeft().startsWith('/oc [CHAT]') ||
       body.trimLeft().startsWith('/opencode [CHAT]');
+
+  /// Ready-to-send task prepared by the chat assistant, if any.
+  String? get taskPrompt => extractTaskPrompt(body);
 
   String? get prUrl =>
       RegExp(r'https://github\.com/[^\s)>\]]+/pull/\d+').firstMatch(body)?.group(0);
@@ -1164,6 +1188,36 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Picks the Build repo from the task text itself: an explicit
+  /// `Build repo: owner/name` wins; otherwise a single known repo slug
+  /// mentioned in the text (ambiguous mentions never auto-switch).
+  String? _detectBuildRepoFromText(String text) {
+    final explicit = detectExplicitBuildRepo(text);
+    if (explicit != null) return explicit;
+    final lower = text.toLowerCase();
+    final found = <String>{};
+    for (final option in _repoOptions) {
+      if (option.isNotEmpty && lower.contains(option.toLowerCase())) {
+        found.add(option);
+      }
+    }
+    return found.length == 1 ? found.first : null;
+  }
+
+  /// Sends an assistant-prepared task (from a chat reply's TASK block)
+  /// as a real task, reusing the normal send flow (including repo
+  /// auto-detection, bot-access setup, and Status refresh).
+  Future<void> _sendTaskPrompt(String prompt) async {
+    if (!mounted || _busy) return;
+    setState(() {
+      _task.text = prompt;
+      _taskMode = 'task';
+    });
+    await _save();
+    if (!mounted) return;
+    await _send();
+  }
+
   Future<void> _send() async {
     FocusScope.of(context).unfocus();
     final task = _task.text.trim();
@@ -1185,6 +1239,21 @@ class _ConsolePageState extends State<ConsolePage> {
 
     try {
       await _save();
+
+      // Auto-switch the Build repo when the task text names one, so the
+      // user doesn't have to repeat themselves via the Menu dropdown.
+      String? autoBuildRepo;
+      if (_taskMode != 'chat') {
+        final detected = _detectBuildRepoFromText(task);
+        if (detected != null && detected != _buildSlug) {
+          final parts = detected.split('/');
+          _buildOwner.text = parts[0];
+          _buildRepo.text = parts[1];
+          autoBuildRepo = detected;
+          await _save();
+          if (mounted) setState(() {});
+        }
+      }
 
       final imageUrls = <String>[];
       final uploadErrors = <String>[];
@@ -1274,6 +1343,8 @@ class _ConsolePageState extends State<ConsolePage> {
       });
 
       final warnings = <String>[
+        if (autoBuildRepo != null)
+          'Build repo auto-set to $autoBuildRepo from your message.',
         if (botAccessWarning != null) botAccessWarning,
         if (uploadErrors.isNotEmpty)
           'Screenshots could not be uploaded: ${uploadErrors.first}',
@@ -2785,7 +2856,12 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   String _cleanBody(String value) {
-    var text = value.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
+    // The ready-to-send task block is shown as a button, not raw text.
+    var text = value.replaceAll(
+      RegExp(r'---TASK---[\s\S]*?---END TASK---'),
+      '',
+    );
+    text = text.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
     text = text.replaceAll(
       RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
       '',
@@ -3371,6 +3447,24 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                   ),
               ],
+            ),
+          ],
+          // Chat assistant prepared a ready-to-send task from the user's
+          // description/screenshot: one tap sends it as a real task.
+          if (!reply.isMine && reply.taskPrompt != null) ...[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.tonalIcon(
+                onPressed: _busy
+                    ? null
+                    : () => _sendTaskPrompt(reply.taskPrompt!),
+                icon: const Icon(Icons.send_rounded, size: 16),
+                label: const Text(
+                  'Send as Task',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
             ),
           ],
         ],

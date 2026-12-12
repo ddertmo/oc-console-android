@@ -47,6 +47,12 @@ Toolchain: Flutter 3.50.2 stable, JDK 17.
   `Build repo: owner/name` and auto-set the console repo's
   `OC_TARGET_REPO_TOKEN` secret (libsodium/PineNaCl sealed box) for
   non-Sonora build repos. Tasks must work with no screenshots attached.
+- Send auto-detects the Build repo from task text (explicit
+  `Build repo: owner/name`, else a single known repo slug) and switches
+  the Menu selection to match. Chat replies may carry a
+  `---TASK---`...`---END TASK---` block rendered as a **Send as Task**
+  button (`extractTaskPrompt` / `_sendTaskPrompt`); keep that protocol
+  in sync with `chat.yml` in the private console repo.
 - Tests in `test/`.
 
 ## Notes
