@@ -69,6 +69,16 @@ The app has four bottom tabs:
    otherwise tap **Merge PR** in Status. Install the new APK from
    **Download APK** in Status when the build finishes.
 
+## Updates
+
+The app checks GitHub for a newer build on startup (and via
+**Menu → Check updates**). If one is available, a banner offers
+**Update now**: the arm64 APK (~half the universal size) downloads
+inside the app with progress, is verified against its SHA-256, then
+the system installer opens. Builds are signed with one stable release
+key (from repo Secrets), so updates install over the old app with your
+token and history intact.
+
 ## How it works
 
 The app is a thin GitHub client. It:

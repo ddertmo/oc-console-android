@@ -63,22 +63,49 @@ jobs:
       - name: Test
         run: flutter test
 
-      # GITHUB_DEVICE_CLIENT_ID is a public GitHub App client ID (not a
-      # secret). Empty = "Connect GitHub" shows the setup guide; the manual
-      # token fallback under Advanced settings still works. See README.
-      - name: Build release APK
+      # Stable release signing from repo secrets (KEYSTORE_BASE64 etc.).
+      # Same key every build, so updates install over the old app with
+      # user data intact. Falls back to debug signing if secrets are unset.
+      - name: Set up release signing
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          flutter build apk --release \
-            --dart-define=GITHUB_CLIENT_ID="${{ vars.GITHUB_DEVICE_CLIENT_ID }}" \
-            --dart-define=GITHUB_AUTH_SCOPE="${{ vars.GITHUB_DEVICE_AUTH_SCOPE }}" \
-            --dart-define=GITHUB_DEVICE_REPOSITORY_ID="${{ vars.GITHUB_DEVICE_REPOSITORY_ID }}"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/oc-console.p12"
+            {
+              echo "storeFile=$RUNNER_TEMP/oc-console.p12"
+              echo "storePassword=$KEYSTORE_PASSWORD"
+              echo "keyAlias=$KEY_ALIAS"
+              echo "keyPassword=$KEY_PASSWORD"
+            } > android/keystore.properties
+            echo "Release signing configured from secrets."
+          else
+            echo "::warning::No KEYSTORE_BASE64 secret; falling back to debug signing"
+          fi
 
-      - name: APK info
+      # arm64-only split APK: roughly half the size of the universal APK.
+      # --build-number (the workflow run number) is the in-app updater's
+      # version code; --build-name comes from pubspec.yaml (1.1.0).
+      - name: Build release APK (arm64)
         run: |
-          APK=build/app/outputs/flutter-apk/app-release.apk
+          flutter build apk --release --split-per-abi \
+            --build-number=${{ github.run_number }}
+
+      - name: APK info and version file
+        run: |
+          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           ls -lh "$APK"
-          sha256sum "$APK" | tee OC-Console.apk.sha256
           cp "$APK" OC-Console.apk
+          sha256sum OC-Console.apk | tee OC-Console.apk.sha256
+          SHA=$(cut -d' ' -f1 OC-Console.apk.sha256)
+          SIZE=$(stat -c%s OC-Console.apk)
+          NAME=$(grep '^version:' pubspec.yaml | sed -E 's/.*:[[:space:]]*([^+]+).*/\1/' | tr -d ' \r')
+          printf '{"version_name":"%s","version_code":%s,"apk":"OC-Console.apk","abi":"arm64-v8a","sha256":"%s","size":%s}\n' \
+            "$NAME" "${{ github.run_number }}" "$SHA" "$SIZE" > version.json
+          cat version.json
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
@@ -87,6 +114,7 @@ jobs:
           path: |
             OC-Console.apk
             OC-Console.apk.sha256
+            version.json
           if-no-files-found: error
           compression-level: 0
           retention-days: 14
@@ -100,7 +128,7 @@ jobs:
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "OC Console — latest APK" \
               --notes "Auto-built from main at ${GITHUB_SHA}."
-          gh release upload "$TAG" OC-Console.apk OC-Console.apk.sha256 \
+          gh release upload "$TAG" OC-Console.apk OC-Console.apk.sha256 version.json \
             --repo "$GITHUB_REPOSITORY" --clobber
           gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
 

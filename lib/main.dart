@@ -1,11 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
+import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -33,6 +37,13 @@ const _githubClientId = String.fromEnvironment('GITHUB_CLIENT_ID');
 /// The user only taps "Generate token" and copies the result.
 const _makeTokenUrl =
     'https://github.com/settings/tokens/new?description=OC%20Console&scopes=repo';
+
+/// In-app updater endpoints (public release, no token needed).
+const _updateCheckUrl =
+    'https://github.com/ddertmo/oc-console-android/releases/download/apk-latest/version.json';
+const _updateApkUrl =
+    'https://github.com/ddertmo/oc-console-android/releases/download/apk-latest/OC-Console.apk';
+const _installerChannel = MethodChannel('oc_console/installer');
 
 Widget _githubMarkImage({double size = 24}) {
   return Image.asset(
@@ -238,6 +249,14 @@ class _ConsolePageState extends State<ConsolePage> {
   final Map<String, _BuildInfo> _buildByPr = {};
   bool _pollingBuilds = false;
 
+  // In-app updater.
+  Map<String, dynamic>? _updateInfo;
+  bool _checkingUpdate = false;
+  bool _downloadingUpdate = false;
+  bool _updateDismissed = false;
+  double _updateProgress = 0;
+  String? _updateError;
+
   String _accessToken = '';
   String? _refreshToken;
   DateTime? _accessExpiresAt;
@@ -343,6 +362,7 @@ class _ConsolePageState extends State<ConsolePage> {
       await _refreshReplies();
       _loadRepoOptions();
     }
+    unawaited(_checkForUpdate());
   }
 
   Future<void> _save() async {
@@ -617,6 +637,196 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  Future<int> _currentVersionCode() async {
+    try {
+      final info = await PackageInfo.fromPlatform();
+      return int.tryParse(info.buildNumber) ?? 0;
+    } catch (_) {
+      return 0;
+    }
+  }
+
+  Future<void> _checkForUpdate({bool manual = false}) async {
+    if (_checkingUpdate) return;
+    setState(() => _checkingUpdate = true);
+    try {
+      final res = await http
+          .get(Uri.parse(_updateCheckUrl))
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode != 200) {
+        if (manual) {
+          _setStatus(
+            'Could not check for updates (${res.statusCode}).',
+            error: true,
+          );
+        }
+        return;
+      }
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final remoteCode =
+          int.tryParse('${data['version_code'] ?? ''}') ?? 0;
+      final currentCode = await _currentVersionCode();
+      if (remoteCode > currentCode) {
+        if (mounted) setState(() => _updateInfo = data);
+        if (manual) _setStatus('Update available.');
+      } else if (manual) {
+        _setStatus('You are up to date.');
+      }
+    } catch (e) {
+      if (manual) {
+        _setStatus('Could not check for updates: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _checkingUpdate = false);
+    }
+  }
+
+  Future<void> _downloadAndInstallUpdate() async {
+    final info = _updateInfo;
+    if (_downloadingUpdate || info == null) return;
+    setState(() {
+      _downloadingUpdate = true;
+      _updateProgress = 0;
+      _updateError = null;
+    });
+    http.Client? client;
+    try {
+      final dir = await getTemporaryDirectory();
+      final file = File('${dir.path}/OC-Console-update.apk');
+      client = http.Client();
+      final request = http.Request('GET', Uri.parse(_updateApkUrl));
+      final response = await client
+          .send(request)
+          .timeout(const Duration(seconds: 30));
+      if (response.statusCode != 200) {
+        throw Exception('download failed (${response.statusCode})');
+      }
+      final total = response.contentLength != null &&
+              response.contentLength! > 0
+          ? response.contentLength!
+          : 1;
+      var received = 0;
+      var lastPercent = -1;
+      final sink = file.openWrite();
+      await for (final chunk in response.stream) {
+        sink.add(chunk);
+        received += chunk.length;
+        final percent = (received * 100 ~/ total).clamp(0, 100);
+        if (percent != lastPercent && mounted) {
+          lastPercent = percent;
+          setState(() => _updateProgress = percent / 100);
+        }
+      }
+      await sink.close();
+
+      final expected = (info['sha256'] ?? '').toString().toLowerCase();
+      if (expected.isNotEmpty) {
+        final digest = await crypto.sha256.bind(file.openRead()).first;
+        if (digest.toString() != expected) {
+          await file.delete();
+          throw Exception('downloaded file failed verification');
+        }
+      }
+
+      final ok = await _installerChannel.invokeMethod<bool>(
+        'installApk',
+        {'path': file.path},
+      );
+      if (ok != true) {
+        throw Exception('could not open the installer');
+      }
+      _setStatus('Installer opened. Tap Install to finish updating.');
+    } catch (e) {
+      if (mounted) {
+        setState(() => _updateError = 'Update failed: $e');
+      }
+    } finally {
+      client?.close();
+      if (mounted) setState(() => _downloadingUpdate = false);
+    }
+  }
+
+  Widget _buildUpdateBanner() {
+    final info = _updateInfo;
+    if (info == null || _updateDismissed) return const SizedBox.shrink();
+    final name = (info['version_name'] ?? '').toString();
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: _accent.withValues(alpha: 0.07),
+          borderRadius: BorderRadius.circular(16),
+          border: Border.all(color: _accent.withValues(alpha: 0.4)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.system_update_alt,
+                  color: _accent,
+                  size: 20,
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    name.isEmpty
+                        ? 'Update available'
+                        : 'Update available — v$name',
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Later',
+                  visualDensity: VisualDensity.compact,
+                  onPressed: _downloadingUpdate
+                      ? null
+                      : () => setState(() => _updateDismissed = true),
+                  icon: const Icon(Icons.close, size: 18, color: _muted),
+                ),
+              ],
+            ),
+            const Text(
+              'Tap Update to download and install right here. '
+              'Your token and history stay.',
+              style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+            ),
+            if (_updateError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _updateError!,
+                style: const TextStyle(color: _red, fontSize: 12),
+              ),
+            ],
+            const SizedBox(height: 10),
+            if (_downloadingUpdate) ...[
+              LinearProgressIndicator(
+                value: _updateProgress <= 0 ? null : _updateProgress,
+                color: _accent,
+                backgroundColor: _border,
+              ),
+              const SizedBox(height: 6),
+              Text(
+                'Downloading ${(_updateProgress * 100).round()}%',
+                style: const TextStyle(color: _muted, fontSize: 12),
+              ),
+            ] else
+              FilledButton.icon(
+                onPressed: _downloadAndInstallUpdate,
+                icon: const Icon(Icons.download, size: 18),
+                label: const Text('Update now'),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
   void _setStatus(String message, {bool error = false}) {
     if (!mounted) return;
     setState(() {
@@ -884,6 +1094,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 const SizedBox(height: 18),
                 _buildComposer(),
                 _buildWorkingBanner(),
+                _buildUpdateBanner(),
               ],
             ),
             _buildStatusTab(),
@@ -1377,11 +1588,29 @@ class _ConsolePageState extends State<ConsolePage> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
       children: [
-        const Text(
-          'Menu',
-          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+        Row(
+          children: [
+            const Text(
+              'Menu',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+            ),
+            const Spacer(),
+            TextButton.icon(
+              onPressed:
+                  _checkingUpdate ? null : () => _checkForUpdate(manual: true),
+              icon: _checkingUpdate
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.system_update_alt, size: 18),
+              label: const Text('Check updates'),
+            ),
+          ],
         ),
         const SizedBox(height: 14),
+        _buildUpdateBanner(),
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),

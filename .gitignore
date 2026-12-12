@@ -37,6 +37,8 @@ migrate_working_dir/
 **/android/local.properties
 **/android/**/GeneratedPluginRegistrant.java
 **/android/key.properties
+**/android/keystore.properties
+*.p12
 *.jks
 *.keystore
 
