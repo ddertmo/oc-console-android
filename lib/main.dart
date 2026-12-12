@@ -1069,7 +1069,7 @@ class _ConsolePageState extends State<ConsolePage> {
         body = StringBuffer('$_commandPrefix ')
           ..writeln(task)
           ..writeln()
-          ..writeln('$buildInstruction$releaseLine')
+          ..writeln('Build repo: $_buildSlug. $buildInstruction$releaseLine')
           ..writeln();
       }
       if (imageUrls.isNotEmpty) {

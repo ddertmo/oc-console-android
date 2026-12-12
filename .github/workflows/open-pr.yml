@@ -1,0 +1,48 @@
+name: Open PR for agent branch
+
+# The private OpenCode console pushes changes to an `opencode/*` branch using a
+# deploy key. Deploy keys cannot call the GitHub API, so this workflow (running
+# in this repo with this repo's own token) opens the pull request for review.
+
+on:
+  push:
+    branches:
+      - 'opencode/**'
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  open-pr:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create pull request if missing
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$BRANCH" \
+            --state open --json number --jq '.[0].number // empty')
+          if [ -n "$existing" ]; then
+            echo "PR #$existing already exists for $BRANCH"
+            exit 0
+          fi
+
+          BODY=$(printf '%s\n' \
+            'Automated changes from the private OpenCode console.' \
+            '' \
+            'Review the diff, then merge to build the APK.' \
+            '' \
+            "Branch: $BRANCH" \
+            'Merging pushes to main and starts the APK build.')
+
+          gh pr create \
+            --repo "$GITHUB_REPOSITORY" \
+            --base main \
+            --head "$BRANCH" \
+            --title "OpenCode task: ${BRANCH#opencode/}" \
+            --body "$BODY"
