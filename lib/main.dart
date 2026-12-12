@@ -68,15 +68,16 @@ class OcConsoleApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final scheme = ColorScheme.fromSeed(
-      seedColor: _accent,
-      brightness: Brightness.dark,
-    ).copyWith(
-      primary: _accent,
-      onPrimary: const Color(0xFF03170A),
-      surface: _card,
-      onSurface: _text,
-    );
+    final scheme =
+        ColorScheme.fromSeed(
+          seedColor: _accent,
+          brightness: Brightness.dark,
+        ).copyWith(
+          primary: _accent,
+          onPrimary: const Color(0xFF03170A),
+          surface: _card,
+          onSurface: _text,
+        );
 
     return MaterialApp(
       title: 'OC Console',
@@ -87,9 +88,9 @@ class OcConsoleApp extends StatelessWidget {
         colorScheme: scheme,
         scaffoldBackgroundColor: _bg,
         textTheme: ThemeData.dark().textTheme.apply(
-              bodyColor: _text,
-              displayColor: _text,
-            ),
+          bodyColor: _text,
+          displayColor: _text,
+        ),
         cardTheme: const CardThemeData(
           color: _card,
           elevation: 0,
@@ -103,8 +104,10 @@ class OcConsoleApp extends StatelessWidget {
           filled: true,
           fillColor: _field,
           isDense: true,
-          contentPadding:
-              const EdgeInsets.symmetric(horizontal: 14, vertical: 14),
+          contentPadding: const EdgeInsets.symmetric(
+            horizontal: 14,
+            vertical: 14,
+          ),
           hintStyle: const TextStyle(color: Color(0xFF5D6A78)),
           border: OutlineInputBorder(
             borderRadius: BorderRadius.circular(12),
@@ -125,8 +128,10 @@ class OcConsoleApp extends StatelessWidget {
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(12),
             ),
-            textStyle:
-                const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            textStyle: const TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w700,
+            ),
           ),
         ),
         outlinedButtonTheme: OutlinedButtonThemeData(
@@ -181,6 +186,140 @@ class _BuildInfo {
   final String? url;
 }
 
+/// One GitHub Actions workflow run, as shown in the Inbox (the in-app
+/// equivalent of the GitHub Mobile inbox rows).
+class WorkflowRunInfo {
+  const WorkflowRunInfo({
+    required this.id,
+    required this.repoSlug,
+    required this.name,
+    required this.title,
+    this.status = '',
+    this.conclusion,
+    this.branch = '',
+    this.createdAt,
+    this.url = '',
+  });
+
+  final int id;
+  final String repoSlug;
+  final String name;
+  final String title;
+  final String status;
+  final String? conclusion;
+  final String branch;
+  final DateTime? createdAt;
+  final String url;
+
+  bool get isCompleted => status == 'completed';
+  bool get isSuccess => isCompleted && conclusion == 'success';
+  bool get isFailure => isCompleted && conclusion != 'success';
+  bool get isRunning => status.isNotEmpty && !isCompleted;
+}
+
+/// Human label for a run/job/step state, e.g. "Failed" or "Running".
+/// Pure helper (unit-testable): takes plain status/conclusion strings.
+String workflowStateLabel(String status, String? conclusion) {
+  if (status.isEmpty) return 'Unknown';
+  if (status != 'completed') return 'Running';
+  return conclusion == 'success' ? 'Success' : 'Failed';
+}
+
+/// Parses one entry of `workflow_runs` from the Actions API.
+/// Returns null for anything that is not a usable run object.
+WorkflowRunInfo? parseWorkflowRun(dynamic item, String repoSlug) {
+  if (item is! Map) return null;
+  final id = int.tryParse((item['id'] ?? '').toString());
+  if (id == null) return null;
+  final name = (item['name'] ?? '').toString().trim();
+  final displayTitle = (item['display_title'] ?? '').toString().trim();
+  final conclusion = (item['conclusion'] ?? '').toString().trim();
+  return WorkflowRunInfo(
+    id: id,
+    repoSlug: repoSlug,
+    name: name.isEmpty ? 'Workflow run' : name,
+    title: displayTitle.isNotEmpty
+        ? displayTitle
+        : (name.isEmpty ? 'Workflow run' : name),
+    status: (item['status'] ?? '').toString().trim().toLowerCase(),
+    conclusion: conclusion.isEmpty ? null : conclusion.toLowerCase(),
+    branch: (item['head_branch'] ?? '').toString().trim(),
+    createdAt: DateTime.tryParse((item['created_at'] ?? '').toString())
+        ?.toLocal(),
+    url: (item['html_url'] ?? '').toString(),
+  );
+}
+
+/// `https://github.com/owner/repo/actions/runs/123` -> (slug, 123).
+/// Lets reply cards open run details in-app instead of the browser.
+({String slug, int id})? parseWorkflowRunUrl(String url) {
+  final match = RegExp(
+    r'https://github\.com/([^/\s]+/[^/\s]+)/actions/runs/(\d+)',
+  ).firstMatch(url);
+  if (match == null) return null;
+  final id = int.tryParse(match.group(2) ?? '');
+  if (id == null) return null;
+  return (slug: match.group(1) ?? '', id: id);
+}
+
+class RunStepInfo {
+  const RunStepInfo({required this.name, this.status = '', this.conclusion});
+
+  final String name;
+  final String status;
+  final String? conclusion;
+}
+
+class RunJobInfo {
+  const RunJobInfo({
+    required this.name,
+    this.status = '',
+    this.conclusion,
+    this.steps = const [],
+  });
+
+  final String name;
+  final String status;
+  final String? conclusion;
+  final List<RunStepInfo> steps;
+}
+
+/// Parses the `jobs` array from `GET .../actions/runs/{id}/jobs`.
+List<RunJobInfo> parseRunJobs(dynamic decoded) {
+  if (decoded is! Map) return const [];
+  final jobsRaw = decoded['jobs'];
+  final jobs = jobsRaw is List ? jobsRaw : const [];
+  final parsed = <RunJobInfo>[];
+  for (final item in jobs) {
+    if (item is! Map) continue;
+    final conclusion = (item['conclusion'] ?? '').toString().trim();
+    final steps = <RunStepInfo>[];
+    final stepsRaw = item['steps'];
+    for (final step in (stepsRaw is List ? stepsRaw : const [])) {
+      if (step is! Map) continue;
+      final stepConclusion = (step['conclusion'] ?? '').toString().trim();
+      steps.add(
+        RunStepInfo(
+          name: (step['name'] ?? '').toString().trim(),
+          status: (step['status'] ?? '').toString().trim().toLowerCase(),
+          conclusion: stepConclusion.isEmpty
+              ? null
+              : stepConclusion.toLowerCase(),
+        ),
+      );
+    }
+    parsed.add(
+      RunJobInfo(
+        name: (item['name'] ?? '').toString().trim(),
+        status: (item['status'] ?? '').toString().trim().toLowerCase(),
+        conclusion: conclusion.isEmpty ? null : conclusion.toLowerCase(),
+        steps: steps,
+      ),
+    );
+  }
+  return parsed;
+}
+
 class _Reply {
   const _Reply({
     required this.body,
@@ -211,7 +350,9 @@ class _Reply {
   String? get taskPrompt => extractTaskPrompt(body);
 
   String? get prUrl =>
-      RegExp(r'https://github\.com/[^\s)>\]]+/pull/\d+').firstMatch(body)?.group(0);
+      RegExp(r'https://github\.com/[^\s)>\]]+/pull/\d+')
+          .firstMatch(body)
+          ?.group(0);
 
   String? get runUrl =>
       RegExp(r'https://github\.com/[^\s)>\]]+/actions/runs/\d+')
@@ -239,6 +380,7 @@ class _ConsolePageState extends State<ConsolePage> {
   final _repo = TextEditingController(text: 'opencode-console');
   final _issue = TextEditingController(text: '1');
   final _task = TextEditingController();
+  final _inboxReply = TextEditingController();
   final _commandController = TextEditingController(text: '/oc');
   final _workflowController = TextEditingController(text: 'build-apk.yml');
   final _tagController = TextEditingController(text: 'apk-latest');
@@ -253,6 +395,10 @@ class _ConsolePageState extends State<ConsolePage> {
   final List<XFile> _images = [];
   final List<_Reply> _replies = [];
 
+  // Inbox: latest workflow runs from the console + build repos.
+  final List<WorkflowRunInfo> _runs = [];
+  bool _refreshingRuns = false;
+
   Timer? _timer;
   bool _busy = false;
   bool _refreshing = false;
@@ -260,9 +406,8 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _connecting = false;
   bool _statusIsError = false;
   String? _status;
-  String? _sentCommentUrl;
 
-  // Bottom-navigation tabs: 0 Task, 1 Status, 2 Profile, 3 Menu.
+  // Bottom-navigation tabs: 0 Task, 1 Inbox, 2 Profile, 3 Menu.
   int _tab = 0;
 
   // Universal settings (Menu tab).
@@ -320,7 +465,7 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _installingWorkflow = false;
   DateTime? _lastSync;
   String _taskMode = 'task'; // 'task' (execute) or 'chat' (assistant Q&A)
-  String _statusFilter = 'all'; // all | chat | task
+  String _statusFilter = 'all'; // all | chat | task | runs | failed
 
   String _accessToken = '';
   String? _refreshToken;
@@ -350,6 +495,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _repo.dispose();
     _issue.dispose();
     _task.dispose();
+    _inboxReply.dispose();
     _commandController.dispose();
     _workflowController.dispose();
     _tagController.dispose();
@@ -373,8 +519,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _buildWorkflow = _workflowController.text.trim();
     _tagController.text = prefs.getString('release_tag') ?? 'apk-latest';
     _releaseTag = _tagController.text.trim();
-    _assetController.text =
-        prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
+    _assetController.text = prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
     _apkAsset = _assetController.text.trim();
     _buildOwner.text = prefs.getString('build_owner') ?? 'ddertmo';
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
@@ -421,8 +566,9 @@ class _ConsolePageState extends State<ConsolePage> {
 
     _refreshToken = await _secure.read(key: 'gh_refresh_token');
     final expiryText = await _secure.read(key: 'gh_access_expires_at');
-    _accessExpiresAt =
-        expiryText == null ? null : DateTime.tryParse(expiryText);
+    _accessExpiresAt = expiryText == null
+        ? null
+        : DateTime.tryParse(expiryText);
     _accessToken = (stored ?? '').trim();
 
     if (!mounted) return;
@@ -440,9 +586,7 @@ class _ConsolePageState extends State<ConsolePage> {
     }
     unawaited(_checkForUpdate());
     if ((prefs.getBool('tutorial_seen') ?? false) == false) {
-      WidgetsBinding.instance.addPostFrameCallback(
-        (_) => _showTutorial(),
-      );
+      WidgetsBinding.instance.addPostFrameCallback((_) => _showTutorial());
     }
   }
 
@@ -476,15 +620,16 @@ class _ConsolePageState extends State<ConsolePage> {
     _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 20), (_) {
       _refreshReplies();
+      _refreshRuns();
     });
   }
 
   Map<String, String> _headers({bool json = false}) => {
-        'Accept': 'application/vnd.github+json',
-        'Authorization': 'Bearer $_accessToken',
-        'X-GitHub-Api-Version': '2022-11-28',
-        if (json) 'Content-Type': 'application/json',
-      };
+    'Accept': 'application/vnd.github+json',
+    'Authorization': 'Bearer $_accessToken',
+    'X-GitHub-Api-Version': '2022-11-28',
+    if (json) 'Content-Type': 'application/json',
+  };
 
   Future<void> _storeAccessToken(
     String token, {
@@ -508,8 +653,7 @@ class _ConsolePageState extends State<ConsolePage> {
     }
 
     if (expiresIn != null) {
-      _accessExpiresAt =
-          DateTime.now().add(Duration(seconds: expiresIn));
+      _accessExpiresAt = DateTime.now().add(Duration(seconds: expiresIn));
       await _secure.write(
         key: 'gh_access_expires_at',
         value: _accessExpiresAt!.toIso8601String(),
@@ -541,7 +685,7 @@ class _ConsolePageState extends State<ConsolePage> {
     if (!mounted) return;
     setState(() {
       _replies.clear();
-      _sentCommentUrl = null;
+      _runs.clear();
     });
   }
 
@@ -550,9 +694,7 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool> _ensureFreshToken({bool force = false}) async {
     if (!_connected) return false;
     final refresh = _refreshToken;
-    if (refresh == null ||
-        refresh.isEmpty ||
-        _githubClientId.trim().isEmpty) {
+    if (refresh == null || refresh.isEmpty || _githubClientId.trim().isEmpty) {
       // Token sign-in (and legacy tokens without a client ID): the token
       // is used as-is; only legacy expiring tokens need a refresh attempt.
       return true;
@@ -664,8 +806,7 @@ class _ConsolePageState extends State<ConsolePage> {
     if (res.statusCode == 401 &&
         (_refreshToken?.isNotEmpty ?? false) &&
         await _ensureFreshToken(force: true)) {
-      res =
-          await http.post(uri, headers: _headers(json: true), body: body);
+      res = await http.post(uri, headers: _headers(json: true), body: body);
     }
     return res;
   }
@@ -687,8 +828,7 @@ class _ConsolePageState extends State<ConsolePage> {
     if (res.statusCode == 401 &&
         (_refreshToken?.isNotEmpty ?? false) &&
         await _ensureFreshToken(force: true)) {
-      res =
-          await http.patch(uri, headers: _headers(json: true), body: body);
+      res = await http.patch(uri, headers: _headers(json: true), body: body);
     }
     return res;
   }
@@ -760,8 +900,7 @@ class _ConsolePageState extends State<ConsolePage> {
         return;
       }
       final data = jsonDecode(res.body) as Map<String, dynamic>;
-      final remoteCode =
-          int.tryParse('${data['version_code'] ?? ''}') ?? 0;
+      final remoteCode = int.tryParse('${data['version_code'] ?? ''}') ?? 0;
       final currentCode = await _currentVersionCode();
       if (remoteCode > currentCode) {
         if (mounted) setState(() => _updateInfo = data);
@@ -798,8 +937,8 @@ class _ConsolePageState extends State<ConsolePage> {
       if (response.statusCode != 200) {
         throw Exception('download failed (${response.statusCode})');
       }
-      final total = response.contentLength != null &&
-              response.contentLength! > 0
+      final total =
+          response.contentLength != null && response.contentLength! > 0
           ? response.contentLength!
           : 1;
       var received = 0;
@@ -825,10 +964,9 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
 
-      final ok = await _installerChannel.invokeMethod<bool>(
-        'installApk',
-        {'path': file.path},
-      );
+      final ok = await _installerChannel.invokeMethod<bool>('installApk', {
+        'path': file.path,
+      });
       if (ok != true) {
         throw Exception('could not open the installer');
       }
@@ -861,11 +999,7 @@ class _ConsolePageState extends State<ConsolePage> {
           children: [
             Row(
               children: [
-                const Icon(
-                  Icons.system_update_alt,
-                  color: _accent,
-                  size: 20,
-                ),
+                const Icon(Icons.system_update_alt, color: _accent, size: 20),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -942,7 +1076,8 @@ class _ConsolePageState extends State<ConsolePage> {
   String _errorMessage(http.Response res) {
     try {
       final data = jsonDecode(res.body);
-      if (data is Map && data['message'] != null) return data['message'].toString();
+      if (data is Map && data['message'] != null)
+        return data['message'].toString();
     } catch (_) {}
     return res.body.length > 240 ? res.body.substring(0, 240) : res.body;
   }
@@ -969,15 +1104,14 @@ class _ConsolePageState extends State<ConsolePage> {
       throw Exception('Console repo secrets key was missing.');
     }
     final sealed = SealedBox(PublicKey(base64Decode(publicKey)));
-    final encrypted = sealed.encrypt(Uint8List.fromList(utf8.encode(_accessToken)));
+    final encrypted = sealed.encrypt(
+      Uint8List.fromList(utf8.encode(_accessToken)),
+    );
     final putRes = await _authedPut(
       Uri.parse(
         'https://api.github.com/repos/$_slug/actions/secrets/OC_TARGET_REPO_TOKEN',
       ),
-      jsonEncode({
-        'encrypted_value': base64Encode(encrypted),
-        'key_id': keyId,
-      }),
+      jsonEncode({'encrypted_value': base64Encode(encrypted), 'key_id': keyId}),
     );
     if (putRes.statusCode != 201 && putRes.statusCode != 204) {
       throw Exception(
@@ -1015,12 +1149,11 @@ class _ConsolePageState extends State<ConsolePage> {
     final ext = rawName.endsWith('.jpg') || rawName.endsWith('.jpeg')
         ? 'jpg'
         : rawName.endsWith('.webp')
-            ? 'webp'
-            : 'png';
+        ? 'webp'
+        : 'png';
     final path =
         'console-uploads/${DateTime.now().millisecondsSinceEpoch}-$index.$ext';
-    final uri =
-        Uri.parse('https://api.github.com/repos/$_slug/contents/$path');
+    final uri = Uri.parse('https://api.github.com/repos/$_slug/contents/$path');
     final res = await _authedPut(
       uri,
       jsonEncode({
@@ -1160,7 +1293,8 @@ class _ConsolePageState extends State<ConsolePage> {
         Uri.parse('https://api.github.com/repos/$_slug/issues'),
         jsonEncode({
           'title': chatName,
-          'body': 'Chat channel started from the OC Console app. '
+          'body':
+              'Chat channel started from the OC Console app. '
               'Build repo: $_buildSlug',
         }),
       );
@@ -1174,7 +1308,10 @@ class _ConsolePageState extends State<ConsolePage> {
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       final number = (data['number'] as num?)?.toInt();
       if (number == null) {
-        _setStatus('Could not start a new chat. Please try again.', error: true);
+        _setStatus(
+          'Could not start a new chat. Please try again.',
+          error: true,
+        );
         return;
       }
       _issue.text = '$number';
@@ -1182,10 +1319,9 @@ class _ConsolePageState extends State<ConsolePage> {
       if (!mounted) return;
       setState(() {
         _replies.clear();
-        _sentCommentUrl = data['html_url']?.toString();
         _tab = 1;
       });
-      _setStatus('New chat started. Say hello in the Task tab (Chat mode).');
+      _setStatus('New chat started. Write in the reply box in the Inbox.');
       await _refreshReplies(manual: true);
     } catch (e) {
       _setStatus('Could not start a new chat: $e', error: true);
@@ -1238,7 +1374,6 @@ class _ConsolePageState extends State<ConsolePage> {
     setState(() {
       _busy = true;
       _status = null;
-      _sentCommentUrl = null;
     });
 
     try {
@@ -1303,8 +1438,8 @@ class _ConsolePageState extends State<ConsolePage> {
         final buildInstruction = workflowName.isEmpty
             ? 'Project type: $typeLabel. Run the repo\'s existing tests/checks.'
             : 'Project type: $typeLabel. Build workflow: $workflowName. '
-                'Follow existing patterns in this repo and make that workflow '
-                'pass (tests + build for this project type).';
+                  'Follow existing patterns in this repo and make that workflow '
+                  'pass (tests + build for this project type).';
         final releaseLine = _apkAsset.trim().isEmpty
             ? ''
             : ' Release tag: $_releaseTag, asset: $_apkAsset.';
@@ -1338,12 +1473,10 @@ class _ConsolePageState extends State<ConsolePage> {
         return;
       }
 
-      final data = jsonDecode(res.body) as Map<String, dynamic>;
       setState(() {
-        _sentCommentUrl = data['html_url']?.toString();
         _task.clear();
         _images.clear();
-        _tab = 1; // jump to Status to watch it progress
+        _tab = 1; // jump to Inbox to watch it progress
       });
 
       final warnings = <String>[
@@ -1400,8 +1533,8 @@ class _ConsolePageState extends State<ConsolePage> {
         if (!isMine && !isBot) continue;
         final commentId = (item['id'] as num?)?.toInt() ?? 0;
         if (_hiddenIds.contains(commentId)) continue;
-        final created =
-            DateTime.tryParse((item['created_at'] ?? '').toString())?.toLocal();
+        final created = DateTime.tryParse((item['created_at'] ?? '').toString())
+            ?.toLocal();
         parsed.add(
           _Reply(
             body: (item['body'] ?? '').toString(),
@@ -1413,8 +1546,11 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
         );
       }
-      parsed.sort((a, b) => (b.created ?? DateTime(2000))
-          .compareTo(a.created ?? DateTime(2000)));
+      parsed.sort(
+        (a, b) => (b.created ?? DateTime(2000)).compareTo(
+          a.created ?? DateTime(2000),
+        ),
+      );
 
       if (!mounted) return;
       setState(() {
@@ -1440,6 +1576,7 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
       await _pollBuilds();
+      unawaited(_refreshRuns());
       if (manual) {
         _setStatus(
           parsed.isEmpty
@@ -1454,6 +1591,484 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Manual Inbox refresh: comments + workflow runs together.
+  Future<void> _refreshInbox({bool manual = false}) async {
+    await _refreshReplies(manual: manual);
+    await _refreshRuns();
+  }
+
+  Future<List<WorkflowRunInfo>> _fetchRunsFrom(Uri uri, String slug) async {
+    try {
+      final res = await _authedGet(uri);
+      if (res.statusCode != 200) return const [];
+      final data = jsonDecode(res.body);
+      if (data is! Map) return const [];
+      final runs = (data['workflow_runs'] as List?) ?? const [];
+      return [
+        for (final item in runs)
+          if (parseWorkflowRun(item, slug) != null)
+            parseWorkflowRun(item, slug)!,
+      ];
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  /// Loads recent runs for the Inbox: all workflows in the console repo
+  /// (OC Chat / OpenCode Console) plus the configured build workflow in
+  /// the build repo. Best-effort: failures just leave the list unchanged.
+  Future<void> _refreshRuns() async {
+    if (_refreshingRuns || !_connected) return;
+    _refreshingRuns = true;
+    try {
+      final byKey = <String, WorkflowRunInfo>{};
+      final consoleRuns = await _fetchRunsFrom(
+        Uri.parse(
+          'https://api.github.com/repos/$_slug/actions/runs?per_page=20',
+        ),
+        _slug,
+      );
+      for (final run in consoleRuns) {
+        byKey['${run.repoSlug}#${run.id}'] = run;
+      }
+      final buildWorkflow = _buildWorkflow.trim();
+      if (buildWorkflow.isNotEmpty) {
+        final buildRuns = await _fetchRunsFrom(
+          Uri.parse(
+            'https://api.github.com/repos/$_buildSlug'
+            '/actions/workflows/$buildWorkflow/runs?per_page=10',
+          ),
+          _buildSlug,
+        );
+        for (final run in buildRuns) {
+          byKey['${run.repoSlug}#${run.id}'] = run;
+        }
+      }
+      final merged = byKey.values.toList()
+        ..sort(
+          (a, b) => (b.createdAt ?? DateTime(2000)).compareTo(
+            a.createdAt ?? DateTime(2000),
+          ),
+        );
+      if (!mounted) return;
+      setState(() {
+        _runs
+          ..clear()
+          ..addAll(merged);
+      });
+    } catch (_) {
+      // Best-effort: the chat/task list above still works without runs.
+    } finally {
+      _refreshingRuns = false;
+    }
+  }
+
+  /// Switches the Inbox thread to another chat channel (issue) in-app.
+  Future<void> _selectChatIssue(int number) async {
+    if (number == _issueNumber) return;
+    _issue.text = '$number';
+    await _save();
+    if (!mounted) return;
+    setState(() => _replies.clear());
+    await _refreshReplies(manual: true);
+  }
+
+  /// Sends the Inbox reply box text through the normal send flow, which
+  /// posts the comment to the current chat issue (chat mode = plain
+  /// comment, task mode = `/oc …`) and jumps back to the Inbox.
+  Future<void> _sendInboxReply() async {
+    if (_busy) return;
+    if (!_connected) {
+      _setStatus('Connect in the Profile tab first.', error: true);
+      return;
+    }
+    final text = _inboxReply.text.trim();
+    if (text.isEmpty) {
+      _setStatus('Write a reply first.', error: true);
+      return;
+    }
+    _task.text = text;
+    _inboxReply.clear();
+    await _save();
+    if (!mounted) return;
+    await _send();
+  }
+
+  Future<List<RunJobInfo>> _fetchRunJobs(WorkflowRunInfo run) async {
+    final res = await _authedGet(
+      Uri.parse(
+        'https://api.github.com/repos/${run.repoSlug}'
+        '/actions/runs/${run.id}/jobs?per_page=100',
+      ),
+    );
+    if (res.statusCode != 200) {
+      throw Exception(_errorMessage(res));
+    }
+    return parseRunJobs(jsonDecode(res.body));
+  }
+
+  Color _statusColor(String status, String? conclusion) {
+    if (status != 'completed') return _amber;
+    return conclusion == 'success' ? _accent : _red;
+  }
+
+  IconData _statusIcon(String status, String? conclusion) {
+    if (status != 'completed') return Icons.hourglass_top;
+    return conclusion == 'success'
+        ? Icons.check_circle_outline
+        : Icons.error_outline;
+  }
+
+  /// Opens a run's jobs/steps inside the app (replaces the old external
+  /// "View run" / "View build" browser links).
+  Future<void> _showRunDetail(WorkflowRunInfo run) async {
+    if (!mounted) return;
+    final jobsFuture = _fetchRunJobs(run);
+    final color = _statusColor(run.status, run.conclusion);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _card,
+      builder: (sheetContext) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    Icon(
+                      _statusIcon(run.status, run.conclusion),
+                      color: color,
+                      size: 22,
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: Text(
+                        run.title.isEmpty ? run.name : run.title,
+                        style: const TextStyle(
+                          fontSize: 16,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Close',
+                      onPressed: () => Navigator.of(sheetContext).pop(),
+                      icon: const Icon(Icons.close, size: 20),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : 'run #${run.id} · ${run.branch}'} · ${_ago(run.createdAt)}',
+                  style: const TextStyle(color: _muted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 2),
+                Text(
+                  workflowStateLabel(run.status, run.conclusion),
+                  style: TextStyle(
+                    color: color,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Divider(height: 24),
+                FutureBuilder<List<RunJobInfo>>(
+                  future: jobsFuture,
+                  builder: (context, snapshot) {
+                    if (snapshot.connectionState != ConnectionState.done) {
+                      return const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 16),
+                        child: Row(
+                          children: [
+                            SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            ),
+                            SizedBox(width: 10),
+                            Text(
+                              'Loading steps…',
+                              style: TextStyle(color: _muted, fontSize: 13),
+                            ),
+                          ],
+                        ),
+                      );
+                    }
+                    if (snapshot.hasError) {
+                      return Text(
+                        'Could not load the steps for this run here. '
+                        'Pull down in the Inbox to try again.',
+                        style: const TextStyle(
+                          color: _red,
+                          fontSize: 13,
+                          height: 1.5,
+                        ),
+                      );
+                    }
+                    final jobs = snapshot.data ?? const <RunJobInfo>[];
+                    if (jobs.isEmpty) {
+                      return const Text(
+                        'No steps are available for this run yet.',
+                        style: TextStyle(color: _muted, fontSize: 13),
+                      );
+                    }
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        for (final job in jobs) ...[
+                          Row(
+                            children: [
+                              Icon(
+                                _statusIcon(job.status, job.conclusion),
+                                size: 17,
+                                color: _statusColor(job.status, job.conclusion),
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  job.name,
+                                  style: const TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                              Text(
+                                workflowStateLabel(job.status, job.conclusion),
+                                style: TextStyle(
+                                  color: _statusColor(
+                                    job.status,
+                                    job.conclusion,
+                                  ),
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                            ],
+                          ),
+                          for (final step in job.steps)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 25, top: 6),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _statusIcon(step.status, step.conclusion),
+                                    size: 14,
+                                    color: _statusColor(
+                                      step.status,
+                                      step.conclusion,
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Expanded(
+                                    child: Text(
+                                      step.name,
+                                      style: const TextStyle(
+                                        color: Color(0xFFC9D1D9),
+                                        fontSize: 12.5,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          const SizedBox(height: 14),
+                        ],
+                      ],
+                    );
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _showRunDetailForUrl(String url) async {
+    final parsed = parseWorkflowRunUrl(url);
+    if (parsed == null) {
+      _setStatus('Could not read that run link.', error: true);
+      return;
+    }
+    await _showRunDetail(
+      WorkflowRunInfo(
+        id: parsed.id,
+        repoSlug: parsed.slug,
+        name: 'Workflow run',
+        title: 'Workflow run',
+        url: url,
+      ),
+    );
+  }
+
+  /// Opens a pull request's details inside the app (replaces the old
+  /// external "View PR" browser link). Merging still works from here.
+  Future<void> _showPrDetail(String prUrl) async {
+    if (!mounted) return;
+    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/(\d+)')
+        .firstMatch(prUrl);
+    if (match == null) {
+      _setStatus('Could not read that pull request link.', error: true);
+      return;
+    }
+    final slug = '${match.group(1)}/${match.group(2)}';
+    final number = match.group(3);
+    Future<Map<String, dynamic>> fetchPr() async {
+      final res = await _authedGet(
+        Uri.parse('https://api.github.com/repos/$slug/pulls/$number'),
+      );
+      if (res.statusCode != 200) {
+        throw Exception(_errorMessage(res));
+      }
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    }
+
+    final prFuture = fetchPr();
+    final alreadyMerged = _mergedPrs.contains(prUrl);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: _card,
+      builder: (sheetContext) => SafeArea(
+        child: ConstrainedBox(
+          constraints: BoxConstraints(
+            maxHeight: MediaQuery.of(sheetContext).size.height * 0.85,
+          ),
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: FutureBuilder<Map<String, dynamic>>(
+              future: prFuture,
+              builder: (context, snapshot) {
+                if (snapshot.connectionState != ConnectionState.done) {
+                  return const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 16),
+                    child: Row(
+                      children: [
+                        SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        SizedBox(width: 10),
+                        Text(
+                          'Loading pull request…',
+                          style: TextStyle(color: _muted, fontSize: 13),
+                        ),
+                      ],
+                    ),
+                  );
+                }
+                if (snapshot.hasError || !snapshot.hasData) {
+                  return const Text(
+                    'Could not load this pull request here. '
+                    'Pull down in the Inbox to try again.',
+                    style: TextStyle(color: _red, fontSize: 13, height: 1.5),
+                  );
+                }
+                final pr = snapshot.data!;
+                final title = (pr['title'] ?? '').toString();
+                final state = (pr['state'] ?? '').toString();
+                final merged = alreadyMerged || pr['merged'] == true;
+                final body = _cleanBody((pr['body'] ?? '').toString());
+                final headRef = ((pr['head'] as Map?)?['ref'] ?? '').toString();
+                final baseRef = ((pr['base'] as Map?)?['ref'] ?? '').toString();
+                final branchLine = headRef.isEmpty || baseRef.isEmpty
+                    ? '$slug #$number'
+                    : '$slug #$number · $headRef → $baseRef';
+                final canMerge =
+                    state == 'open' && !merged && !_mergedPrs.contains(prUrl);
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          merged
+                              ? Icons.check_circle
+                              : (state == 'open'
+                                    ? Icons.merge_type
+                                    : Icons.info_outline),
+                          color: merged ? _accent : _amber,
+                          size: 22,
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            title.isEmpty ? 'Pull request #$number' : title,
+                            style: const TextStyle(
+                              fontSize: 16,
+                              fontWeight: FontWeight.w800,
+                              height: 1.35,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          tooltip: 'Close',
+                          onPressed: () => Navigator.of(sheetContext).pop(),
+                          icon: const Icon(Icons.close, size: 20),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      branchLine,
+                      style: const TextStyle(color: _muted, fontSize: 12.5),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      merged ? 'Merged' : state,
+                      style: TextStyle(
+                        color: merged ? _accent : _amber,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    if (body.isNotEmpty) ...[
+                      const SizedBox(height: 12),
+                      Text(
+                        body,
+                        style: const TextStyle(
+                          color: Color(0xFFC9D1D9),
+                          fontSize: 13,
+                          height: 1.55,
+                        ),
+                      ),
+                    ],
+                    if (canMerge) ...[
+                      const SizedBox(height: 16),
+                      FilledButton.icon(
+                        onPressed: _mergingPrs.contains(prUrl)
+                            ? null
+                            : () {
+                                Navigator.of(sheetContext).pop();
+                                _mergePr(prUrl);
+                              },
+                        icon: const Icon(Icons.merge_type, size: 18),
+                        label: Text(
+                          _mergingPrs.contains(prUrl) ? 'Merging…' : 'Merge PR',
+                        ),
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   String _ago(DateTime? time) {
     if (time == null) return '';
     final diff = DateTime.now().difference(time);
@@ -1465,7 +2080,9 @@ class _ConsolePageState extends State<ConsolePage> {
 
   @override
   Widget build(BuildContext context) {
-    final hasWorking = _replies.any((r) => !r.isMine && r.isAck);
+    final hasWorking =
+        _replies.any((r) => !r.isMine && r.isAck) ||
+        _runs.any((r) => r.isRunning || r.isFailure);
     return Scaffold(
       body: SafeArea(
         child: IndexedStack(
@@ -1481,7 +2098,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 _buildUpdateBanner(),
               ],
             ),
-            _buildStatusTab(),
+            _buildInboxTab(),
             ListView(
               padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
               children: [
@@ -1508,26 +2125,24 @@ class _ConsolePageState extends State<ConsolePage> {
           NavigationDestination(
             icon: Badge(
               isLabelVisible: hasWorking,
-              child: const Icon(Icons.bolt),
+              child: const Icon(Icons.inbox_outlined),
             ),
-            label: 'Status',
+            label: 'Inbox',
           ),
           const NavigationDestination(
             icon: Icon(Icons.person_outline),
             label: 'Profile',
           ),
-          const NavigationDestination(
-            icon: Icon(Icons.menu),
-            label: 'Menu',
-          ),
+          const NavigationDestination(icon: Icon(Icons.menu), label: 'Menu'),
         ],
       ),
     );
   }
 
   Widget _buildWorkingBanner() {
-    final working =
-        _replies.where((r) => !r.isMine && r.isAck).toList(growable: false);
+    final working = _replies
+        .where((r) => !r.isMine && r.isAck)
+        .toList(growable: false);
     if (working.isEmpty) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(top: 14),
@@ -1732,7 +2347,10 @@ class _ConsolePageState extends State<ConsolePage> {
               children: [
                 OutlinedButton.icon(
                   onPressed: _busy ? null : _pickImages,
-                  icon: const Icon(Icons.add_photo_alternate_outlined, size: 18),
+                  icon: const Icon(
+                    Icons.add_photo_alternate_outlined,
+                    size: 18,
+                  ),
                   label: const Text('Screenshot'),
                 ),
                 const SizedBox(width: 10),
@@ -1756,7 +2374,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     )
                   : const Icon(Icons.send_rounded, size: 19),
               label: Text(
-                _busy ? 'Working...' : (isChat ? 'Send message' : 'Send to OpenCode'),
+                _busy
+                    ? 'Working...'
+                    : (isChat ? 'Send message' : 'Send to OpenCode'),
               ),
             ),
             if (_status != null) ...[
@@ -1817,21 +2437,20 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   ButtonStyle _greenPillStyle() => FilledButton.styleFrom(
-        backgroundColor: const Color(0xFF12994A),
-        foregroundColor: Colors.white,
-        minimumSize: const Size.fromHeight(52),
-        shape: const StadiumBorder(),
-        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-      );
+    backgroundColor: const Color(0xFF12994A),
+    foregroundColor: Colors.white,
+    minimumSize: const Size.fromHeight(52),
+    shape: const StadiumBorder(),
+    textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+  );
 
   ButtonStyle _outlinePillStyle() => OutlinedButton.styleFrom(
-        foregroundColor: _text,
-        side: const BorderSide(color: _border),
-        minimumSize: const Size.fromHeight(50),
-        shape: const StadiumBorder(),
-        textStyle:
-            const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
-      );
+    foregroundColor: _text,
+    side: const BorderSide(color: _border),
+    minimumSize: const Size.fromHeight(50),
+    shape: const StadiumBorder(),
+    textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
+  );
 
   Widget _buildConnection() {
     final connected = _connected;
@@ -1933,7 +2552,9 @@ class _ConsolePageState extends State<ConsolePage> {
                         ),
                       )
                     : const Icon(Icons.key_rounded, size: 19),
-                label: Text(_connecting ? 'Connecting...' : 'Connect with token'),
+                label: Text(
+                  _connecting ? 'Connecting...' : 'Connect with token',
+                ),
               ),
               const SizedBox(height: 10),
               OutlinedButton.icon(
@@ -1963,7 +2584,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 child: const Text('Disconnect GitHub'),
               ),
             ],
-            ],
+          ],
         ),
       ),
     );
@@ -2024,8 +2645,9 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   void _applyProjectType(String type) {
-    final repoName =
-        _buildRepo.text.trim().isEmpty ? 'app' : _buildRepo.text.trim();
+    final repoName = _buildRepo.text.trim().isEmpty
+        ? 'app'
+        : _buildRepo.text.trim();
     setState(() => _projectType = type);
     switch (type) {
       case 'web':
@@ -2059,7 +2681,9 @@ class _ConsolePageState extends State<ConsolePage> {
     try {
       // Installed workflows in the build repo.
       var res = await _authedGet(
-        Uri.parse('https://api.github.com/repos/$_buildSlug/actions/workflows?per_page=100'),
+        Uri.parse(
+          'https://api.github.com/repos/$_buildSlug/actions/workflows?per_page=100',
+        ),
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -2076,7 +2700,9 @@ class _ConsolePageState extends State<ConsolePage> {
 
       // Release tags in the build repo.
       res = await _authedGet(
-        Uri.parse('https://api.github.com/repos/$_buildSlug/releases?per_page=20'),
+        Uri.parse(
+          'https://api.github.com/repos/$_buildSlug/releases?per_page=20',
+        ),
       );
       if (res.statusCode == 200) {
         final releases = (jsonDecode(res.body) as List).cast<dynamic>();
@@ -2091,7 +2717,9 @@ class _ConsolePageState extends State<ConsolePage> {
 
       // Open issues in the target repo (console issue picker).
       res = await _authedGet(
-        Uri.parse('https://api.github.com/repos/$_slug/issues?state=open&per_page=20'),
+        Uri.parse(
+          'https://api.github.com/repos/$_slug/issues?state=open&per_page=20',
+        ),
       );
       if (res.statusCode == 200) {
         final issues = (jsonDecode(res.body) as List).cast<dynamic>();
@@ -2143,8 +2771,7 @@ class _ConsolePageState extends State<ConsolePage> {
         if (asset is! Map) continue;
         final name = (asset['name'] ?? '').toString();
         // Only installable APK files are choices here.
-        if (name.toLowerCase().endsWith('.apk') &&
-            !names.contains(name)) {
+        if (name.toLowerCase().endsWith('.apk') && !names.contains(name)) {
           names.add(name);
         }
       }
@@ -2207,7 +2834,8 @@ class _ConsolePageState extends State<ConsolePage> {
       final res = await _authedPut(
         uri,
         jsonEncode({
-          'message': 'ci: add ${template.fileName} (${template.label} template)',
+          'message':
+              'ci: add ${template.fileName} (${template.label} template)',
           'content': base64Encode(utf8.encode(template.content)),
           if (sha != null) 'sha': sha,
         }),
@@ -2285,21 +2913,23 @@ class _ConsolePageState extends State<ConsolePage> {
             'code/open-source patterns, then codes.',
       ),
       (
-        Icons.bolt,
-        '2. Status — chat & tracking',
-        'Your messages and the bot’s replies stay here like a chat, saved '
-            'on GitHub.\n\n'
+        Icons.inbox_outlined,
+        '2. Inbox — chat, tasks & runs',
+        'Your messages, the bot’s replies and workflow runs stay here like '
+            'a chat inbox — no GitHub visit needed. Tap a run to see its '
+            'steps right here.\n\n'
             'The bot keeps working while this app is closed. Reopen the app '
             'and pull down to refresh — everything is still here.\n\n'
-            'Tip: in the Task tab switch to Chat mode to just ask the '
-            'assistant anything — it answers here, no code changes.\n\n'
+            'Tip: use the reply box at the bottom of the Inbox to keep the '
+            'conversation going in Chat mode, or switch it to Task mode to '
+            'run a code change.\n\n'
             'Delete only hides an item on this phone; GitHub is never changed.',
       ),
       (
         Icons.merge_type,
         '3. Merge & build — right here',
-        'When the bot is Done with a pull request, tap Merge PR in Status '
-            '(or turn on Auto-merge in Menu).\n\n'
+        'When the bot is Done with a pull request, tap Merge PR in the '
+            'Inbox (or turn on Auto-merge in Menu).\n\n'
             'You’ll see Building… then a Download button here — no need to '
             'visit GitHub links.',
       ),
@@ -2430,13 +3060,13 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Widget _buildMenuTab() {
     final slug = _slug;
-    final options =
-        _repoOptions.contains(slug) ? _repoOptions : [slug, ..._repoOptions];
+    final options = _repoOptions.contains(slug)
+        ? _repoOptions
+        : [slug, ..._repoOptions];
     final buildOptions = _repoOptions.contains(_buildSlug)
         ? _repoOptions
         : [_buildSlug, ..._repoOptions];
-    final template =
-        workflowTemplates[_projectType] ?? androidWorkflowTemplate;
+    final template = workflowTemplates[_projectType] ?? androidWorkflowTemplate;
     final issueOpts = _issueOptions.any((o) => o.number == _issueNumber)
         ? _issueOptions
         : [(number: _issueNumber, title: 'Console'), ..._issueOptions];
@@ -2451,8 +3081,9 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             const Spacer(),
             TextButton.icon(
-              onPressed:
-                  _checkingUpdate ? null : () => _checkForUpdate(manual: true),
+              onPressed: _checkingUpdate
+                  ? null
+                  : () => _checkForUpdate(manual: true),
               icon: _checkingUpdate
                   ? const SizedBox(
                       width: 16,
@@ -2519,8 +3150,9 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
-                  onPressed:
-                      _installingWorkflow ? null : _installWorkflowTemplate,
+                  onPressed: _installingWorkflow
+                      ? null
+                      : _installWorkflowTemplate,
                   icon: _installingWorkflow
                       ? const SizedBox(
                           width: 16,
@@ -2539,8 +3171,10 @@ class _ConsolePageState extends State<ConsolePage> {
                           try {
                             await _ensureConsoleRepoAccess();
                           } catch (e) {
-                            _setStatus('Could not set up bot access: $e',
-                                error: true);
+                            _setStatus(
+                              'Could not set up bot access: $e',
+                              error: true,
+                            );
                           } finally {
                             if (mounted) setState(() => _busy = false);
                           }
@@ -2563,14 +3197,9 @@ class _ConsolePageState extends State<ConsolePage> {
                   children: [
                     Expanded(
                       child: DropdownButton<String>(
-                        value: options.contains(slug)
-                            ? slug
-                            : options.first,
+                        value: options.contains(slug) ? slug : options.first,
                         isExpanded: true,
-                        underline: Container(
-                          height: 1,
-                          color: _border,
-                        ),
+                        underline: Container(height: 1, color: _border),
                         items: [
                           for (final name in options)
                             DropdownMenuItem(
@@ -2601,8 +3230,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                     IconButton(
                       tooltip: 'Refresh repositories',
-                      onPressed:
-                          _reposLoading ? null : () => _loadRepoOptions(showStatus: true),
+                      onPressed: _reposLoading
+                          ? null
+                          : () => _loadRepoOptions(showStatus: true),
                       icon: _reposLoading
                           ? const SizedBox(
                               width: 18,
@@ -2731,10 +3361,7 @@ class _ConsolePageState extends State<ConsolePage> {
                         for (final name in buildOptions)
                           DropdownMenuItem(
                             value: name,
-                            child: Text(
-                              name,
-                              overflow: TextOverflow.ellipsis,
-                            ),
+                            child: Text(name, overflow: TextOverflow.ellipsis),
                           ),
                       ],
                       onChanged: (value) async {
@@ -2808,11 +3435,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                     const SizedBox(width: 10),
                     OutlinedButton.icon(
-                      onPressed: () => _open(
-                        'https://github.com/$_slug/issues/$_issueNumber',
-                      ),
-                      icon: const Icon(Icons.open_in_new, size: 17),
-                      label: const Text('Issue'),
+                      onPressed: () => setState(() => _tab = 1),
+                      icon: const Icon(Icons.inbox_outlined, size: 17),
+                      label: const Text('Inbox'),
                     ),
                   ],
                 ),
@@ -2901,10 +3526,7 @@ class _ConsolePageState extends State<ConsolePage> {
         RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
         '',
       );
-      line = line.replaceAll(
-        RegExp(r'https://github\.com/\S+/pull/\d+'),
-        '',
-      );
+      line = line.replaceAll(RegExp(r'https://github\.com/\S+/pull/\d+'), '');
       line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
       line = line.replaceAll('**', '').replaceAll('`', '');
       line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
@@ -3040,9 +3662,7 @@ class _ConsolePageState extends State<ConsolePage> {
         if (mounted) {
           setState(() {});
           _setStatus(
-            automatic
-                ? 'Pull request merged. Building…'
-                : 'Merged. Building…',
+            automatic ? 'Pull request merged. Building…' : 'Merged. Building…',
           );
         }
         await _pollBuilds();
@@ -3069,9 +3689,8 @@ class _ConsolePageState extends State<ConsolePage> {
     _pollingBuilds = true;
     try {
       for (final prUrl in pending) {
-        final match =
-            RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
-                .firstMatch(prUrl);
+        final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
+            .firstMatch(prUrl);
         if (match == null) continue;
         final uri = Uri.parse(
           'https://api.github.com/repos/${match[1]}/${match[2]}'
@@ -3087,8 +3706,9 @@ class _ConsolePageState extends State<ConsolePage> {
         Map? chosen;
         for (final run in runs) {
           if (run is! Map) continue;
-          final created =
-              DateTime.tryParse((run['created_at'] ?? '').toString());
+          final created = DateTime.tryParse(
+            (run['created_at'] ?? '').toString(),
+          );
           if (mergeTime == null ||
               created == null ||
               !created.isBefore(
@@ -3117,121 +3737,375 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
-  Widget _buildStatusTab() {
+  Widget _buildInboxTab() {
     return RefreshIndicator(
-      onRefresh: () => _refreshReplies(manual: true),
+      onRefresh: () => _refreshInbox(manual: true),
       child: ListView(
-      physics: const AlwaysScrollableScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
-      children: [
-        Row(
-          children: [
-            const Icon(Icons.bolt, size: 22, color: _accent),
-            const SizedBox(width: 8),
-            const Text(
-              'Status',
-              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
-            ),
-            const Spacer(),
-            IconButton(
-              tooltip: 'New chat',
-              onPressed: _startNewChat,
-              icon: const Icon(Icons.add_comment_outlined, size: 20),
-            ),
-            IconButton(
-              tooltip: 'Refresh',
-              onPressed: () => _refreshReplies(manual: true),
-              icon: const Icon(Icons.refresh, size: 20),
-            ),
-            if (_replies.isNotEmpty)
-              TextButton.icon(
-                onPressed: _clearAllActivity,
-                icon: const Icon(Icons.delete_outline, size: 17),
-                label: const Text('Clear'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+        children: [
+          Row(
+            children: [
+              const Icon(Icons.inbox_outlined, size: 22, color: _accent),
+              const SizedBox(width: 8),
+              const Text(
+                'Inbox',
+                style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
               ),
-          ],
-        ),
-        const SizedBox(height: 4),
-        const Text(
-          'Your tasks and the bot’s replies, newest first. '
-          'Delete only hides items here — GitHub is never changed.',
-          style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
-        ),
-        if (_lastSync != null) ...[
-          const SizedBox(height: 4),
-          Text(
-            'Updated ${_ago(_lastSync)} · pull down to refresh',
-            style: const TextStyle(color: _muted, fontSize: 11.5),
+              const Spacer(),
+              IconButton(
+                tooltip: 'New chat',
+                onPressed: _startNewChat,
+                icon: const Icon(Icons.add_comment_outlined, size: 20),
+              ),
+              IconButton(
+                tooltip: 'Refresh',
+                onPressed: () => _refreshInbox(manual: true),
+                icon: const Icon(Icons.refresh, size: 20),
+              ),
+              if (_replies.isNotEmpty)
+                TextButton.icon(
+                  onPressed: _clearAllActivity,
+                  icon: const Icon(Icons.delete_outline, size: 17),
+                  label: const Text('Clear'),
+                ),
+            ],
           ),
+          const SizedBox(height: 4),
+          const Text(
+            'Chats, tasks and workflow runs in one place — no GitHub visit '
+            'needed. Tap a run to see its steps here. Delete only hides '
+            'items here — GitHub is never changed.',
+            style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+          ),
+          if (_lastSync != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              'Updated ${_ago(_lastSync)} · pull down to refresh',
+              style: const TextStyle(color: _muted, fontSize: 11.5),
+            ),
+          ],
+          if (_status != null) ...[const SizedBox(height: 12), _buildStatus()],
+          const SizedBox(height: 14),
+          Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            children: [
+              for (final entry in const [
+                ('all', 'All'),
+                ('chat', 'Chat'),
+                ('task', 'Tasks'),
+                ('runs', 'Runs'),
+                ('failed', 'Failed'),
+              ])
+                ChoiceChip(
+                  label: Text(entry.$2),
+                  selected: _statusFilter == entry.$1,
+                  onSelected: (_) => setState(() => _statusFilter = entry.$1),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          if (_statusFilter != 'runs' && _statusFilter != 'failed') ...[
+            _buildChatSwitcher(),
+          ],
+          if (_statusFilter == 'all' ||
+              _statusFilter == 'runs' ||
+              _statusFilter == 'failed') ...[
+            const Text(
+              'WORKFLOW RUNS',
+              style: TextStyle(
+                color: _muted,
+                fontSize: 11,
+                letterSpacing: 1.6,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+            Builder(
+              builder: (context) {
+                final filteredRuns = _runs.where((r) {
+                  if (_statusFilter == 'failed') return r.isFailure;
+                  return true;
+                }).toList();
+                if (filteredRuns.isEmpty) {
+                  return const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                        'No workflow runs loaded yet. Pull down to refresh.',
+                        style: TextStyle(
+                          color: _muted,
+                          fontSize: 13,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                return Column(
+                  children: [
+                    for (final run in filteredRuns.take(15)) _buildRunCard(run),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              'CHAT / TASKS',
+              style: TextStyle(
+                color: _muted,
+                fontSize: 11,
+                letterSpacing: 1.6,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 8),
+          ],
+          if (_statusFilter == 'runs')
+            const SizedBox.shrink()
+          else if (_replies.isEmpty)
+            const Card(
+              child: Padding(
+                padding: EdgeInsets.all(16),
+                child: Text(
+                  'No activity yet. Send a chat or task from the Task tab and it '
+                  'will appear here automatically.',
+                  style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+                ),
+              ),
+            )
+          else ...[
+            Builder(
+              builder: (context) {
+                final filtered = _replies.where((r) {
+                  if (_statusFilter == 'chat') return r.isChat;
+                  if (_statusFilter == 'task') return !r.isChat;
+                  if (_statusFilter == 'failed') return r.isFailed;
+                  return true;
+                }).toList();
+                if (filtered.isEmpty) {
+                  return const Card(
+                    child: Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Text(
+                        'Nothing here for this filter. Tap "All" to see everything.',
+                        style: TextStyle(
+                          color: _muted,
+                          fontSize: 13,
+                          height: 1.5,
+                        ),
+                      ),
+                    ),
+                  );
+                }
+                return Column(
+                  children: [for (final reply in filtered) _buildReply(reply)],
+                );
+              },
+            ),
+          ],
+          if (_connected) ...[const SizedBox(height: 6), _buildInboxReplyBox()],
         ],
-        if (_status != null) ...[
-          const SizedBox(height: 12),
-          _buildStatus(),
-        ],
-        const SizedBox(height: 14),
+      ),
+    );
+  }
+
+  /// Tappable chat channels (#1, #2, #3…) so switching threads happens
+  /// here in the Inbox instead of in Menu settings.
+  Widget _buildChatSwitcher() {
+    final options = _issueOptions.any((o) => o.number == _issueNumber)
+        ? _issueOptions
+        : [(number: _issueNumber, title: 'Console'), ..._issueOptions];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text(
+          'CHATS',
+          style: TextStyle(
+            color: _muted,
+            fontSize: 11,
+            letterSpacing: 1.6,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 8),
         Wrap(
           spacing: 8,
           runSpacing: 8,
           children: [
-            for (final entry in const [
-              ('all', 'All'),
-              ('chat', 'Chat'),
-              ('task', 'Tasks'),
-            ])
+            for (final option in options)
               ChoiceChip(
-                label: Text(entry.$2),
-                selected: _statusFilter == entry.$1,
-                onSelected: (_) => setState(() => _statusFilter = entry.$1),
+                label: ConstrainedBox(
+                  constraints: const BoxConstraints(maxWidth: 220),
+                  child: Text(
+                    '#${option.number} ${option.title}'.trim(),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                selected: option.number == _issueNumber,
+                onSelected: (_) => _selectChatIssue(option.number),
               ),
           ],
         ),
-        const SizedBox(height: 10),
-        if (_replies.isEmpty)
-          const Card(
-            child: Padding(
-              padding: EdgeInsets.all(16),
-              child: Text(
-                'No activity yet. Send a chat or task from the Task tab and it '
-                'will appear here automatically.',
-                style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        const SizedBox(height: 16),
+      ],
+    );
+  }
+
+  Widget _buildRunCard(WorkflowRunInfo run) {
+    final color = _statusColor(run.status, run.conclusion);
+    final title = run.title.isNotEmpty ? run.title : run.name;
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.055),
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: color.withValues(alpha: 0.28)),
+      ),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(16),
+        onTap: () => _showRunDetail(run),
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Icon(
+                _statusIcon(run.status, run.conclusion),
+                color: color,
+                size: 20,
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13.5,
+                        fontWeight: FontWeight.w700,
+                        height: 1.4,
+                      ),
+                    ),
+                    const SizedBox(height: 3),
+                    Text(
+                      '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : run.branch} · ${_ago(run.createdAt)}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: _muted, fontSize: 11.5),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      workflowStateLabel(run.status, run.conclusion),
+                      style: TextStyle(
+                        color: color,
+                        fontSize: 12,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.chevron_right, color: _muted, size: 18),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Reply box for the current chat thread. Sends through the normal
+  /// flow: Chat mode posts a plain comment, Task mode posts a real task.
+  Widget _buildInboxReplyBox() {
+    final isTask = _taskMode != 'chat';
+    final currentTitle = _issueOptions
+        .firstWhere(
+          (o) => o.number == _issueNumber,
+          orElse: () => (number: _issueNumber, title: ''),
+        )
+        .title;
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Reply in this chat',
+              style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              currentTitle.isEmpty
+                  ? 'Chat #$_issueNumber · stays in this app, no GitHub visit needed.'
+                  : '#$_issueNumber $currentTitle · stays in this app.',
+              style: const TextStyle(
+                color: _muted,
+                fontSize: 12.5,
+                height: 1.45,
               ),
             ),
-          )
-        else ...[
-          Builder(builder: (context) {
-            final filtered = _replies.where((r) {
-              if (_statusFilter == 'chat') return r.isChat;
-              if (_statusFilter == 'task') return !r.isChat;
-              return true;
-            }).toList();
-            if (filtered.isEmpty) {
-              return const Card(
-                child: Padding(
-                  padding: EdgeInsets.all(16),
-                  child: Text(
-                    'Nothing here for this filter. Tap "All" to see everything.',
-                    style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
-                  ),
+            const SizedBox(height: 12),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'chat',
+                  label: Text('Chat'),
+                  icon: Icon(Icons.chat_bubble_outline, size: 16),
                 ),
-              );
-            }
-            return Column(
-              children: [for (final reply in filtered) _buildReply(reply)],
-            );
-          }),
-        ],
-        if (_sentCommentUrl != null) ...[
-          const SizedBox(height: 6),
-          Align(
-            alignment: Alignment.centerLeft,
-            child: TextButton.icon(
-              onPressed: () => _open(_sentCommentUrl!),
-              icon: const Icon(Icons.chat_bubble_outline, size: 16),
-              label: const Text('Open my last comment'),
+                ButtonSegment(
+                  value: 'task',
+                  label: Text('Task'),
+                  icon: Icon(Icons.edit_note, size: 16),
+                ),
+              ],
+              selected: {_taskMode},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) {
+                setState(() => _taskMode = selection.first);
+                _save();
+              },
+              style: SegmentedButton.styleFrom(
+                textStyle: const TextStyle(fontSize: 11),
+              ),
             ),
-          ),
-        ],
-      ],
+            const SizedBox(height: 12),
+            TextField(
+              controller: _inboxReply,
+              minLines: 2,
+              maxLines: 5,
+              decoration: InputDecoration(
+                hintText: isTask
+                    ? 'Describe the fix or feature…'
+                    : 'Write a message…',
+              ),
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _busy ? null : _sendInboxReply,
+              icon: _busy
+                  ? const SizedBox(
+                      width: 18,
+                      height: 18,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const Icon(Icons.send_rounded, size: 18),
+              label: Text(isTask ? 'Send task' : 'Send reply'),
+            ),
+            if (isTask) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Runs as a task in $_buildSlug and opens a pull request here.',
+                style: const TextStyle(color: _muted, fontSize: 11.5),
+              ),
+            ],
+          ],
+        ),
       ),
     );
   }
@@ -3273,12 +4147,10 @@ class _ConsolePageState extends State<ConsolePage> {
     final mergeError = pr == null ? null : _mergeErrors[pr];
     final build = pr == null ? null : _buildByPr[pr];
 
+    // Downloading a build file is the only external action left on a
+    // reply card. Run details and PR details open inside the app.
     final links = <(String, String)>[
-      // Chat replies deliberately hide "View run": chatting should never
-      // throw the user onto a workflow page.
-      if (reply.runUrl != null && !reply.isChat) ('View run', reply.runUrl!),
       if (reply.apkUrl != null && !merged) ('Download build', reply.apkUrl!),
-      ('GitHub', reply.url),
     ];
 
     return Container(
@@ -3314,11 +4186,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 tooltip: 'Delete activity',
                 visualDensity: VisualDensity.compact,
                 onPressed: () => _deleteActivity(reply),
-                icon: const Icon(
-                  Icons.delete_outline,
-                  size: 18,
-                  color: _muted,
-                ),
+                icon: const Icon(Icons.delete_outline, size: 18, color: _muted),
               ),
             ],
           ),
@@ -3372,9 +4240,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     label: Text(merging ? 'Merging…' : 'Merge PR'),
                   ),
                   TextButton.icon(
-                    onPressed: () => _open(pr),
-                    icon: const Icon(Icons.open_in_new, size: 16),
-                    label: const Text('View PR'),
+                    onPressed: () => _showPrDetail(pr),
+                    icon: const Icon(Icons.visibility_outlined, size: 16),
+                    label: const Text('PR details'),
                   ),
                 ],
               ),
@@ -3415,9 +4283,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                     if (build.url != null && build.url!.isNotEmpty)
                       TextButton.icon(
-                        onPressed: () => _open(build.url!),
-                        icon: const Icon(Icons.open_in_new, size: 16),
-                        label: const Text('View build'),
+                        onPressed: () => _showRunDetailForUrl(build.url!),
+                        icon: const Icon(Icons.timeline_outlined, size: 16),
+                        label: const Text('Build details'),
                       ),
                   ],
                 )
@@ -3435,6 +4303,17 @@ class _ConsolePageState extends State<ConsolePage> {
                 style: const TextStyle(color: _red, fontSize: 12, height: 1.5),
               ),
             ],
+          ],
+          if (reply.runUrl != null && !reply.isChat) ...[
+            const SizedBox(height: 4),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: () => _showRunDetailForUrl(reply.runUrl!),
+                icon: const Icon(Icons.timeline_outlined, size: 16),
+                label: const Text('Run details'),
+              ),
+            ),
           ],
           if (links.isNotEmpty) ...[
             const SizedBox(height: 4),
@@ -3493,8 +4372,8 @@ class _ConsolePageState extends State<ConsolePage> {
         const Text(
           '1. Send the task + screenshots\n'
           '2. Bot plans, researches, reviews, then codes\n'
-          '3. Auto-merge (Menu toggle) or tap Merge PR in Status\n'
-          '4. The build runs and Download appears in Status',
+          '3. Auto-merge (Menu toggle) or tap Merge PR in the Inbox\n'
+          '4. The build runs and Download appears in the Inbox',
           style: TextStyle(color: _muted, fontSize: 12.5, height: 1.6),
         ),
         const SizedBox(height: 12),
@@ -3503,10 +4382,9 @@ class _ConsolePageState extends State<ConsolePage> {
           runSpacing: 8,
           children: [
             TextButton.icon(
-              onPressed: () =>
-                  _open('https://github.com/$_slug/issues/$_issueNumber'),
-              icon: const Icon(Icons.terminal, size: 16),
-              label: const Text('Console issue'),
+              onPressed: () => setState(() => _tab = 1),
+              icon: const Icon(Icons.inbox_outlined, size: 16),
+              label: const Text('Open Inbox'),
             ),
             TextButton.icon(
               onPressed: () => _open(
@@ -3519,12 +4397,6 @@ class _ConsolePageState extends State<ConsolePage> {
                 _apkAsset.trim().isEmpty ? 'Latest release' : 'Latest build',
               ),
             ),
-            TextButton.icon(
-              onPressed: () =>
-                  _open('https://github.com/ddertmo/oc-console-android'),
-              icon: const Icon(Icons.code, size: 16),
-              label: const Text('Source'),
-            ),
           ],
         ),
         const SizedBox(height: 8),
@@ -3536,4 +4408,3 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 }
-
