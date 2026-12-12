@@ -4,8 +4,9 @@ A small Android app for sending OpenCode tasks from your phone to the private
 `ddertmo/opencode-console` GitHub issue — with screenshots — and watching the
 result (Working → PR → APK).
 
-No GitHub token to create or paste: tap **Connect GitHub**, enter a one-time
-code on GitHub, approve, and you're connected.
+Sign-in is one tap: **Continue with GitHub** → GitHub login/authorize in the
+browser → automatically back in the app, Connected. No codes to copy, no
+token to paste.
 
 ## Download
 
@@ -20,11 +21,11 @@ from your browser/files app.
 
 ## Use
 
-1. Open **OC Console** → **Connection** → tap **Connect GitHub**.
-2. Tap **Copy code**, then **Open GitHub to authorize**.
-3. Enter the code on GitHub, approve access, and return to the app.
-   The app detects success automatically and shows **Connected** with your
-   GitHub username.
+1. Open **OC Console** → **Connection** → tap **Continue with GitHub**.
+2. GitHub opens in the browser/Custom Tab. Sign in if asked, then tap
+   **Authorize** for OC Console.
+3. You return to the app automatically, already **Connected** as your
+   GitHub username, with the repository shown.
 4. Type a task (one bug or feature at a time).
 5. Tap **Screenshot** to attach up to 3 images — they are uploaded to the private
    console repo, never made public.
@@ -38,19 +39,17 @@ in the UI and never logged. **Disconnect GitHub** deletes it from the phone;
 to also revoke it on GitHub's side, remove the app under your GitHub
 Settings → Applications.
 
-> Upgrading from the manual-token build? Your saved token is migrated
-> automatically into secure storage and removed from plain preferences.
-> A manual token field remains under **Advanced settings** as a fallback;
-> normal users do not need it.
+> Upgrading? Previously saved tokens (manual or device-flow) are migrated
+> into secure storage and keep working where possible. A manual token field
+> remains under **Advanced settings** as a fallback; normal users do not
+> need it.
 
 ## Connect GitHub setup (app owner, one-time)
 
-“Connect GitHub” uses the GitHub Device Flow. GitHub requires this app to
-have its **own** GitHub App registration (or OAuth App) — there is no shared
-client ID we can borrow. The client ID is a public identifier (safe to bake
-into an APK); the app never needs a client secret.
+Browser sign-in needs three owner-side pieces. Ordinary users only ever tap
+**Continue with GitHub**.
 
-### Recommended: GitHub App (least privilege)
+### A. GitHub App
 
 1. While signed in as the account that owns the app (e.g. `ddertmo`), go to
    https://github.com/settings/apps/new
@@ -58,65 +57,97 @@ into an APK); the app never needs a client secret.
    - **GitHub App name:** `OC Console` (must be unique under your account —
      add a suffix if taken, e.g. `OC Console ddertmo`)
    - **Homepage URL:** `https://github.com/ddertmo/oc-console-android`
-   - **Callback URL:** if the form requires one, enter
-     `https://github.com/login/device` (ignored for device flow)
-   - **Webhook:** uncheck **Active** (this app has no server/webhook)
+   - **Callback URL:** exactly `occonsole://auth`
+   - **Webhook:** uncheck **Active** (this app has no webhook server)
 3. Under **Identifying and authorizing users**:
-   - Check **Enable Device Flow** ✅
-   - Leave **Expire user-to-server tokens** checked ✅ (so you get a refresh
-     token and stay connected; the app requests the `offline_access` scope)
+   - Leave **Enable Device Flow** **unchecked** — it is no longer used
+   - Leave **Expire user-to-server tokens** checked ✅ (the app requests the
+     `offline_access` scope, so it receives a refresh token and stays signed in)
 4. Under **Repository permissions**, set only:
    - **Issues: Read and write** (post/read task comments + bot replies)
    - **Contents: Read and write** (upload screenshots to the console repo)
    - Metadata stays **Read-only** (automatically required). No other permissions.
 5. Click **Create GitHub App**.
-6. Open the app's settings → **Identifying and authorizing users** and confirm
-   **Enable Device Flow** is checked. Optionally enable **User-to-server token
-   expiration** under **Optional features** if prompted.
-7. Copy the **Client ID** (looks like `Iv1...` / `Iv23...`). This is public —
-   it is not a secret.
-8. In this repo: **Settings → Secrets and variables → Actions → Variables →
-   New repository variable**:
-   - `GITHUB_DEVICE_CLIENT_ID` = the Client ID from step 7
-   - Optional: `GITHUB_DEVICE_REPOSITORY_ID` = `1492942458`
-     (restricts the issued token to `ddertmo/opencode-console` only)
-   - Leave `GITHUB_AUTH_SCOPE` unset (defaults to `offline_access`, correct
-     for GitHub Apps)
-9. Rebuild: **Actions → Build APK → Run workflow** (or push any commit).
-   The workflow passes the client ID with `--dart-define`, so the new APK's
-   **Connect GitHub** button works.
-10. Install the new APK and test: Connection → **Connect GitHub** → copy the
-    code → **Open GitHub to authorize** → approve → return to the app.
-    When GitHub asks which repositories the app may access, select only
-    `ddertmo/opencode-console`.
+6. In the app settings, copy the **Client ID** (public, looks like `Iv1...`),
+   then **Generate a new client secret** and copy it once. The secret goes
+   only into the auth proxy (step B) — never into this repo or the APK.
 
-If the button says sign-in is “not set up yet”, the
-`GITHUB_DEVICE_CLIENT_ID` variable is missing/empty or the APK was built
-before it was set — set it (step 8) and rebuild (step 9).
+### B. Auth proxy (free Cloudflare Worker)
+
+GitHub requires the client secret to exchange an authorization code, and a
+secret must never ship inside an app. The tiny stateless proxy in
+[`auth-proxy/`](auth-proxy/) holds it server-side. It stores and logs nothing.
+
+Easiest setup (dashboard, no local tools — free tier is plenty):
+
+1. Create a free Cloudflare account; note your `*.workers.dev` subdomain.
+2. **Workers & Pages → Create → Worker**, name it `oc-console-auth`, deploy
+   the starter, then **Edit code**: replace everything with the contents of
+   [`auth-proxy/worker.js`](auth-proxy/worker.js) and **Deploy**.
+3. Worker **Settings → Variables and Secrets**, add:
+   - `CLIENT_ID` (plain text) = Client ID from step A6
+   - `CLIENT_SECRET` (**Secret** type) = client secret from step A6
+   - `REDIRECT_URI` (plain text) = `occonsole://auth`
+   - `REPOSITORY_ID` (plain text, optional) = `1492942458`
+     (pins issued tokens to `ddertmo/opencode-console`; the repo in
+     `wrangler.toml` already sets `REDIRECT_URI`)
+4. Copy the worker URL, e.g. `https://oc-console-auth.<you>.workers.dev`.
+   Opening `<url>/health` should show `{"ok":true,...}`.
+
+Command-line alternative: `cd auth-proxy && npx wrangler login &&
+npx wrangler secret put CLIENT_SECRET && npx wrangler deploy`
+(plus `CLIENT_ID`/`REPOSITORY_ID` via `wrangler secret put` or dashboard).
+
+### C. Repository variables + rebuild
+
+In this repo: **Settings → Secrets and variables → Actions → Variables →
+New repository variable**:
+
+| Variable | Value |
+|---|---|
+| `GITHUB_CLIENT_ID` | Client ID from A6 (public) |
+| `GITHUB_AUTH_PROXY_URL` | Worker URL from B4 (public) |
+| `GITHUB_AUTH_REPOSITORY_ID` | `1492942458` (optional) |
+| `GITHUB_AUTH_SCOPE` | leave unset (defaults to `offline_access`) |
+
+Then rebuild: **Actions → Build APK → Run workflow** (or push any commit).
+The workflow passes these public values with `--dart-define`.
+
+If **Continue with GitHub** says sign-in “isn’t available yet”, one of the
+variables is missing/empty or the APK predates them — set them and rebuild.
+
+When GitHub asks which repositories the app may access during first
+authorization, select only `ddertmo/opencode-console`.
+
+### Security notes
+
+- The client secret exists **only** in Cloudflare (secret env var). It is
+  never in this repo, the APK, or the app.
+- The proxy is stateless: codes/verifiers/tokens are forwarded to GitHub
+  and immediately returned to the app, never stored or logged.
+- The proxy URL itself is public; using it still requires a genuine code +
+  PKCE verifier from a GitHub authorization for this app, and resulting
+  tokens act only as the authorizing user, limited to the app's
+  permissions (and pinned repository when configured).
+- If the secret ever leaks: generate a new one in the GitHub App settings
+  and update the Cloudflare secret.
 
 ### Alternative: OAuth App
 
-Developer settings → **OAuth Apps** → New OAuth App → enable **Device Flow**
-in its settings → use its Client ID as `GITHUB_DEVICE_CLIENT_ID` and also set
-`GITHUB_AUTH_SCOPE=repo`. OAuth tokens are broader (`repo` scope) and do not
-refresh like GitHub App tokens, so the GitHub App above is preferred.
-
-### Permissions the app requests
-
-| Permission | Why |
-|---|---|
-| Issues: Read and write | Post `/oc` tasks and read bot replies on the console issue |
-| Contents: Read and write | Upload screenshots into the private console repo |
-| (GitHub App) Metadata: Read-only | Automatically required by GitHub |
+Developer settings → **OAuth Apps** → New OAuth App with callback
+`occonsole://auth` → use its Client ID + a generated secret in the proxy
+(step B), and set `GITHUB_AUTH_SCOPE=repo`. OAuth tokens are broader
+(`repo` scope), so the GitHub App above is preferred.
 
 ## How it works
 
 The app is a thin GitHub client. It:
 
-- Runs the GitHub Device Flow (`POST /login/device/code`, then polls
-  `POST /login/oauth/access_token`, handling `authorization_pending`,
-  `slow_down`, `access_denied`, and `expired_token`) and refreshes expiring
-  tokens automatically.
+- Signs in with the browser authorization-code flow + PKCE
+  (`flutter_appauth` / AppAuth in a Custom Tab, random `state`, S256):
+  GitHub → redirect to `occonsole://auth` → the app exchanges the code
+  through the auth proxy and stores the tokens in secure storage.
+  Expiring tokens are refreshed automatically (via the proxy).
 - POSTs a `/oc ...` comment to the console issue (REST API).
 - Uploads screenshots as files in the private console repo and puts their raw
   URLs in the comment (the OpenCode workflow downloads them with its own token).
@@ -129,40 +160,44 @@ revoking on GitHub's side is done in GitHub Settings → Applications.
 
 ## Testing
 
-CI runs `flutter test` (mock-HTTP unit tests for device-code parsing,
-pending→success polling, denial handling, and token refresh) before building.
+CI runs three suites before building the APK:
 
-Manual checks on a phone (after the one-time GitHub App setup above):
+- `flutter analyze` (non-blocking)
+- `node --test auth-proxy/worker.test.mjs` — proxy exchange/refresh,
+  redirect validation, repository pinning, fail-closed config
+- `flutter test` — proxy client, token parsing, error mapping
 
-- First-time connect, successful authorization → “Connected as @you”
-- Cancel in the app during authorization → back to “Not connected”
-- Deny access on GitHub → error state with **Try again**
-- Let the code expire (15 min) or kill the network mid-poll → clear error, retry works
+Manual checks on a phone (after the one-time setup above):
+
+- First-time sign-in: tap → GitHub → Authorize → back in app, Connected
+- Browser already logged in → straight to the authorize screen
+- Deny on GitHub, or close/back out of the browser → cancelled, still usable
+- Airplane mode during sign-in → clear error, retry works
 - Restart the app while connected → still connected
 - Disconnect → reconnect → works again
 - Send a task with a screenshot after connecting → bot replies appear in Activity
 
 ## Build from source
 
-Set the client ID (see setup above), then:
-
 ```bash
 flutter pub get
 flutter build apk --release \
-  --dart-define=GITHUB_CLIENT_ID=<your-client-id>
+  --dart-define=GITHUB_CLIENT_ID=<your-client-id> \
+  --dart-define=GITHUB_AUTH_PROXY_URL=<your-worker-url>
 ```
 
 Pushing to `main` also builds via `.github/workflows/build-apk.yml`, passing
-the `GITHUB_DEVICE_CLIENT_ID` repository variable, and updates the
-`apk-latest` release.
+the repository variables above, and updates the `apk-latest` release.
 
 ## Credits
 
 - GitHub logo: GitHub, Inc. — used to identify the GitHub service this app talks
   to. Mark rendered from [Simple Icons](https://simpleicons.org) (CC0).
-- Device flow follows GitHub's official docs:
+- Browser sign-in follows GitHub's official web-flow docs:
   https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app
-- Built with Flutter, `flutter_secure_storage`, and the public GitHub REST API.
+  and the [AppAuth](https://appauth.io) / `flutter_appauth` libraries.
+- Built with Flutter, `flutter_appauth`, `flutter_secure_storage`, and the
+  public GitHub REST API.
 
 ## License
 

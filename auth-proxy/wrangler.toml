@@ -1,0 +1,14 @@
+name = "oc-console-auth"
+main = "worker.js"
+compatibility_date = "2025-01-01"
+
+# Set these in the Cloudflare dashboard (Workers & Pages -> oc-console-auth
+# -> Settings -> Variables and Secrets), NEVER commit their values here:
+#
+#   CLIENT_ID       (plain text) - GitHub App client ID (public)
+#   CLIENT_SECRET   (secret)     - GitHub App client secret
+#   REDIRECT_URI    (plain text) - occonsole://auth
+#   REPOSITORY_ID   (plain text, optional) - 1492942458 (opencode-console)
+
+[vars]
+REDIRECT_URI = "occonsole://auth"
