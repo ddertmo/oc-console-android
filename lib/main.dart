@@ -215,6 +215,48 @@ class WorkflowRunInfo {
   bool get isSuccess => isCompleted && conclusion == 'success';
   bool get isFailure => isCompleted && conclusion != 'success';
   bool get isRunning => status.isNotEmpty && !isCompleted;
+
+  /// Stable identity of a run across repos: `<repoSlug>#<runId>`.
+  String get key => workflowRunKey(repoSlug, id);
+}
+
+/// Stable identity of a workflow run across repos.
+String workflowRunKey(String repoSlug, int id) => '$repoSlug#$id';
+
+/// Serializes a run so a bookmark survives restarts (and still shows its
+/// details even if the run later drops out of the recent-runs list).
+Map<String, dynamic> workflowRunToBookmarkJson(WorkflowRunInfo run) => {
+  'id': run.id,
+  'repoSlug': run.repoSlug,
+  'name': run.name,
+  'title': run.title,
+  'status': run.status,
+  'conclusion': run.conclusion,
+  'branch': run.branch,
+  'createdAt': run.createdAt?.toIso8601String(),
+  'url': run.url,
+};
+
+/// Inverse of [workflowRunToBookmarkJson]; null for unusable input.
+WorkflowRunInfo? workflowRunFromBookmarkJson(dynamic item) {
+  if (item is! Map) return null;
+  final id = int.tryParse((item['id'] ?? '').toString());
+  final repoSlug = (item['repoSlug'] ?? '').toString().trim();
+  if (id == null || repoSlug.isEmpty) return null;
+  final conclusion = (item['conclusion'] ?? '').toString().trim();
+  return WorkflowRunInfo(
+    id: id,
+    repoSlug: repoSlug,
+    name: (item['name'] ?? '').toString().trim().isEmpty
+        ? 'Workflow run'
+        : (item['name'] ?? '').toString().trim(),
+    title: (item['title'] ?? '').toString().trim(),
+    status: (item['status'] ?? '').toString().trim().toLowerCase(),
+    conclusion: conclusion.isEmpty ? null : conclusion.toLowerCase(),
+    branch: (item['branch'] ?? '').toString().trim(),
+    createdAt: DateTime.tryParse((item['createdAt'] ?? '').toString()),
+    url: (item['url'] ?? '').toString().trim(),
+  );
 }
 
 /// Human label for a run/job/step state, e.g. "Failed" or "Running".
@@ -436,6 +478,12 @@ class _ConsolePageState extends State<ConsolePage> {
   final List<WorkflowRunInfo> _runs = [];
   bool _refreshingRuns = false;
 
+  // Bookmarked runs (snapshot per run key): protected from deletion and
+  // shown pinned at the top of WORKFLOW RUNS. Deleted run keys are hidden
+  // even if a stale list still contains them.
+  final Map<String, WorkflowRunInfo> _bookmarkedRuns = {};
+  final Set<String> _deletedRunKeys = {};
+
   Timer? _timer;
   bool _busy = false;
   bool _refreshing = false;
@@ -572,6 +620,13 @@ class _ConsolePageState extends State<ConsolePage> {
           .whereType<int>(),
     );
     _mergedPrs.addAll(prefs.getStringList('merged_prs') ?? []);
+    _deletedRunKeys.addAll(prefs.getStringList('deleted_run_keys') ?? const []);
+    for (final raw in prefs.getStringList('bookmarked_runs') ?? const []) {
+      try {
+        final run = workflowRunFromBookmarkJson(jsonDecode(raw));
+        if (run != null) _bookmarkedRuns[run.key] = run;
+      } catch (_) {}
+    }
     final mergeTimesText = prefs.getString('merge_times');
     if (mergeTimesText != null) {
       try {
@@ -869,6 +924,18 @@ class _ConsolePageState extends State<ConsolePage> {
         (_refreshToken?.isNotEmpty ?? false) &&
         await _ensureFreshToken(force: true)) {
       res = await http.patch(uri, headers: _headers(json: true), body: body);
+    }
+    return res;
+  }
+
+  /// DELETE with the same token-refresh-on-401 pattern as the other verbs.
+  Future<http.Response> _authedDelete(Uri uri) async {
+    await _ensureFreshToken();
+    var res = await http.delete(uri, headers: _headers());
+    if (res.statusCode == 401 &&
+        (_refreshToken?.isNotEmpty ?? false) &&
+        await _ensureFreshToken(force: true)) {
+      res = await http.delete(uri, headers: _headers());
     }
     return res;
   }
@@ -1696,9 +1763,16 @@ class _ConsolePageState extends State<ConsolePage> {
         );
       if (!mounted) return;
       setState(() {
+        // Deleted runs never come back, and live data refreshes the
+        // bookmark snapshots (status/conclusion can change over time).
         _runs
           ..clear()
-          ..addAll(merged);
+          ..addAll(merged.where((r) => !_deletedRunKeys.contains(r.key)));
+        for (final run in merged) {
+          if (_bookmarkedRuns.containsKey(run.key)) {
+            _bookmarkedRuns[run.key] = run;
+          }
+        }
       });
     } catch (_) {
       // Best-effort: the chat/task list above still works without runs.
@@ -1763,6 +1837,105 @@ class _ConsolePageState extends State<ConsolePage> {
         : Icons.error_outline;
   }
 
+  Future<void> _saveRunActions() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList(
+      'bookmarked_runs',
+      _bookmarkedRuns.values
+          .map((r) => jsonEncode(workflowRunToBookmarkJson(r)))
+          .toList(),
+    );
+    await prefs.setStringList('deleted_run_keys', _deletedRunKeys.toList());
+  }
+
+  /// Bookmarks (pins) or unbookmarks a run. Bookmarked runs are protected:
+  /// they cannot be deleted from the app until unbookmarked.
+  Future<void> _toggleRunBookmark(WorkflowRunInfo run) async {
+    setState(() {
+      if (_bookmarkedRuns.containsKey(run.key)) {
+        _bookmarkedRuns.remove(run.key);
+      } else {
+        _bookmarkedRuns[run.key] = run;
+      }
+    });
+    await _saveRunActions();
+    _setStatus(
+      _bookmarkedRuns.containsKey(run.key)
+          ? 'Bookmarked. It stays at the top and cannot be deleted.'
+          : 'Bookmark removed.',
+    );
+  }
+
+  /// Deletes a workflow run from GitHub itself (not just this phone).
+  /// Bookmarked runs are refused. On success (or if GitHub says the run is
+  /// already gone) the card is removed here too and stays removed.
+  Future<void> _deleteRun(WorkflowRunInfo run) async {
+    if (_bookmarkedRuns.containsKey(run.key)) {
+      _setStatus(
+        'This run is bookmarked, so it cannot be deleted. '
+        'Remove the bookmark first if you really want it gone.',
+        error: true,
+      );
+      return;
+    }
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Delete this run from GitHub?'),
+        content: Text(
+          'This permanently deletes run #${run.id} from GitHub '
+          '(${run.repoSlug}) — not just from this phone. It cannot be '
+          'undone.\n\n'
+          'Bookmarked runs are protected and cannot be deleted.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _red),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete from GitHub'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      final res = await _authedDelete(
+        Uri.parse(
+          'https://api.github.com/repos/${run.repoSlug}'
+          '/actions/runs/${run.id}',
+        ),
+      );
+      if (res.statusCode == 204 || res.statusCode == 404) {
+        _deletedRunKeys.add(run.key);
+        await _saveRunActions();
+        if (!mounted) return;
+        setState(() {
+          _runs.removeWhere((r) => r.key == run.key);
+          _bookmarkedRuns.remove(run.key);
+        });
+        _setStatus(
+          res.statusCode == 204
+              ? 'Run deleted from GitHub.'
+              : 'Run was already gone on GitHub — removed here.',
+        );
+      } else {
+        _setStatus(
+          'Could not delete the run (${res.statusCode}): '
+          '${_errorMessage(res)}',
+          error: true,
+        );
+      }
+    } catch (e) {
+      _setStatus('Could not delete the run: $e', error: true);
+    }
+  }
+
   /// Opens a run's jobs/steps inside the app (replaces the old external
   /// "View run" / "View build" browser links).
   Future<void> _showRunDetail(WorkflowRunInfo run) async {
@@ -1821,6 +1994,60 @@ class _ConsolePageState extends State<ConsolePage> {
                     fontSize: 13,
                     fontWeight: FontWeight.w700,
                   ),
+                ),
+                const SizedBox(height: 10),
+                StatefulBuilder(
+                  builder: (context, setRowState) {
+                    final isBookmarked = _bookmarkedRuns.containsKey(run.key);
+                    return Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        if (run.url.isNotEmpty)
+                          FilledButton.tonalIcon(
+                            onPressed: () => _open(run.url),
+                            icon: const Icon(Icons.open_in_new, size: 16),
+                            label: const Text('Jump to GitHub'),
+                          ),
+                        OutlinedButton.icon(
+                          onPressed: () async {
+                            await _toggleRunBookmark(run);
+                            setRowState(() {});
+                          },
+                          icon: Icon(
+                            isBookmarked
+                                ? Icons.bookmark
+                                : Icons.bookmark_border,
+                            size: 16,
+                          ),
+                          label: Text(isBookmarked ? 'Bookmarked' : 'Bookmark'),
+                        ),
+                        if (!isBookmarked)
+                          TextButton.icon(
+                            onPressed: () {
+                              Navigator.of(sheetContext).pop();
+                              _deleteRun(run);
+                            },
+                            style: TextButton.styleFrom(foregroundColor: _red),
+                            icon: const Icon(Icons.delete_outline, size: 16),
+                            label: const Text('Delete from GitHub'),
+                          )
+                        else
+                          const Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.lock_outline, size: 14, color: _muted),
+                              SizedBox(width: 4),
+                              Text(
+                                'Bookmarked — protected from deletion',
+                                style: TextStyle(color: _muted, fontSize: 12),
+                              ),
+                            ],
+                          ),
+                      ],
+                    );
+                  },
                 ),
                 const Divider(height: 24),
                 FutureBuilder<List<RunJobInfo>>(
@@ -3846,8 +4073,9 @@ class _ConsolePageState extends State<ConsolePage> {
           const SizedBox(height: 4),
           const Text(
             'Chats, tasks and workflow runs in one place — no GitHub visit '
-            'needed. Tap a run to see its steps here. Delete only hides '
-            'items here — GitHub is never changed.',
+            'needed. Tap a run to see its steps here. The trash button on a '
+            'run deletes it from GitHub for good; bookmarked runs are '
+            'protected and cannot be deleted.',
             style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
           ),
           if (_lastSync != null) ...[
@@ -3899,11 +4127,13 @@ class _ConsolePageState extends State<ConsolePage> {
             Builder(
               builder: (context) {
                 final chatFilter = _runChatFilter;
-                String chatTitleFor(int number) => _issueOptions.firstWhere(
+                String chatTitleFor(int number) => _issueOptions
+                    .firstWhere(
                       (o) => o.number == number,
                       orElse: () => (number: number, title: ''),
-                    ).title;
-                final filteredRuns = _runs.where((r) {
+                    )
+                    .title;
+                bool matchesFilters(WorkflowRunInfo r) {
                   if (chatFilter != null &&
                       !workflowRunMatchesChat(
                         r,
@@ -3915,8 +4145,30 @@ class _ConsolePageState extends State<ConsolePage> {
                   }
                   if (_statusFilter == 'failed') return r.isFailure;
                   return true;
-                }).toList();
-                if (filteredRuns.isEmpty) {
+                }
+
+                // Bookmarked runs pin to the top (live data wins over the
+                // saved snapshot) and are protected from deletion.
+                final liveByKey = {for (final r in _runs) r.key: r};
+                final visibleBookmarked =
+                    _bookmarkedRuns.values
+                        .map((s) => liveByKey[s.key] ?? s)
+                        .where(
+                          (r) =>
+                              matchesFilters(r) &&
+                              !_deletedRunKeys.contains(r.key),
+                        )
+                        .toList()
+                      ..sort(
+                        (a, b) => (b.createdAt ?? DateTime(2000)).compareTo(
+                          a.createdAt ?? DateTime(2000),
+                        ),
+                      );
+                final filteredRuns = _runs
+                    .where((r) => !_bookmarkedRuns.containsKey(r.key))
+                    .where(matchesFilters)
+                    .toList();
+                if (filteredRuns.isEmpty && visibleBookmarked.isEmpty) {
                   return Card(
                     child: Padding(
                       padding: const EdgeInsets.all(16),
@@ -3935,6 +4187,21 @@ class _ConsolePageState extends State<ConsolePage> {
                 }
                 return Column(
                   children: [
+                    if (visibleBookmarked.isNotEmpty) ...[
+                      const Text(
+                        'BOOKMARKED — tap for details · protected from deletion',
+                        style: TextStyle(
+                          color: _muted,
+                          fontSize: 11,
+                          letterSpacing: 1.6,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      for (final run in visibleBookmarked)
+                        _buildRunCard(run, bookmarked: true),
+                      const SizedBox(height: 6),
+                    ],
                     for (final run in filteredRuns.take(15)) _buildRunCard(run),
                   ],
                 );
@@ -4062,7 +4329,7 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  Widget _buildRunCard(WorkflowRunInfo run) {
+  Widget _buildRunCard(WorkflowRunInfo run, {bool bookmarked = false}) {
     final color = _statusColor(run.status, run.conclusion);
     final title = run.title.isNotEmpty ? run.title : run.name;
     return Container(
@@ -4119,6 +4386,33 @@ class _ConsolePageState extends State<ConsolePage> {
                   ],
                 ),
               ),
+              if (bookmarked)
+                const Padding(
+                  padding: EdgeInsets.only(top: 2),
+                  child: Icon(Icons.bookmark, color: _accent, size: 18),
+                )
+              else ...[
+                IconButton(
+                  tooltip: 'Bookmark (protects from deletion)',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  onPressed: () => _toggleRunBookmark(run),
+                  icon: const Icon(
+                    Icons.bookmark_border,
+                    color: _muted,
+                    size: 19,
+                  ),
+                ),
+                IconButton(
+                  tooltip: 'Delete run from GitHub',
+                  visualDensity: VisualDensity.compact,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  onPressed: () => _deleteRun(run),
+                  icon: const Icon(Icons.delete_outline, color: _red, size: 19),
+                ),
+              ],
               const Icon(Icons.chevron_right, color: _muted, size: 18),
             ],
           ),
