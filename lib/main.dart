@@ -204,7 +204,6 @@ class _ConsolePageState extends State<ConsolePage> {
   Timer? _timer;
   bool _busy = false;
   bool _refreshing = false;
-  bool _showAdvanced = false;
   bool _showManualToken = false;
   bool _connecting = false;
   bool _statusIsError = false;
@@ -290,7 +289,11 @@ class _ConsolePageState extends State<ConsolePage> {
         prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
     _apkAsset = _assetController.text.trim();
     _autoMerge = prefs.getBool('auto_merge') ?? true;
-    _hiddenIds.addAll(prefs.getStringList('hidden_comment_ids') ?? []);
+    _hiddenIds.addAll(
+      (prefs.getStringList('hidden_comment_ids') ?? [])
+          .map(int.tryParse)
+          .whereType<int>(),
+    );
     _mergedPrs.addAll(prefs.getStringList('merged_prs') ?? []);
     final mergeTimesText = prefs.getString('merge_times');
     if (mergeTimesText != null) {
@@ -1698,7 +1701,7 @@ class _ConsolePageState extends State<ConsolePage> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(
         'hidden_comment_ids',
-        _hiddenIds.toList(),
+        _hiddenIds.map((e) => e.toString()).toList(),
       );
     }
     if (!mounted) return;
@@ -1739,7 +1742,10 @@ class _ConsolePageState extends State<ConsolePage> {
       if (reply.id != 0) _hiddenIds.add(reply.id);
     }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList('hidden_comment_ids', _hiddenIds.toList());
+    await prefs.setStringList(
+      'hidden_comment_ids',
+      _hiddenIds.map((e) => e.toString()).toList(),
+    );
     if (!mounted) return;
     setState(_replies.clear);
   }
