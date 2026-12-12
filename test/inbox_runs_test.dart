@@ -1,6 +1,13 @@
 import 'package:flutter_test/flutter_test.dart';
 import 'package:oc_console/main.dart';
 
+WorkflowRunInfo _run(String repoSlug) => WorkflowRunInfo(
+  id: 1,
+  repoSlug: repoSlug,
+  name: 'Build',
+  title: 'Build',
+);
+
 void main() {
   group('parseWorkflowRun', () {
     test('parses a failed run (the red inbox rows)', () {
@@ -126,6 +133,127 @@ void main() {
       expect(parseRunJobs(null), isEmpty);
       expect(parseRunJobs({'no_jobs': true}), isEmpty);
       expect(parseRunJobs({'jobs': 'nope'}), isEmpty);
+    });
+  });
+
+  group('workflowRunMatchesChat', () {
+    const console = 'ddertmo/opencode-console';
+    const sonora = 'ddertmo/sonora';
+    const android = 'ddertmo/oc-console-android';
+
+    test('a console run matches #1 only', () {
+      final run = _run(console);
+      expect(workflowRunMatchesChat(run, 1, 'Console', console), isTrue);
+      expect(workflowRunMatchesChat(run, 2, 'Sonora chat', console), isFalse);
+      expect(
+        workflowRunMatchesChat(run, 3, 'OC Console Android chat', console),
+        isFalse,
+      );
+    });
+
+    test('a Sonora run matches #2 only', () {
+      final run = _run(sonora);
+      expect(workflowRunMatchesChat(run, 1, 'Console', console), isFalse);
+      expect(workflowRunMatchesChat(run, 2, 'Sonora chat', console), isTrue);
+      expect(
+        workflowRunMatchesChat(run, 3, 'OC Console Android chat', console),
+        isFalse,
+      );
+    });
+
+    test('an OC Console Android run matches #3 only', () {
+      final run = _run(android);
+      expect(workflowRunMatchesChat(run, 1, 'Console', console), isFalse);
+      expect(workflowRunMatchesChat(run, 2, 'Sonora chat', console), isFalse);
+      expect(
+        workflowRunMatchesChat(run, 3, 'OC Console Android chat', console),
+        isTrue,
+      );
+    });
+
+    test('checks android before the generic console in a title', () {
+      expect(
+        workflowRunMatchesChat(
+          _run(android),
+          3,
+          'OC Console Android chat',
+          console,
+        ),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(
+          _run(console),
+          3,
+          'OC Console Android chat',
+          console,
+        ),
+        isFalse,
+      );
+    });
+
+    test('console title variants and an empty title match #1', () {
+      final run = _run(console);
+      expect(
+        workflowRunMatchesChat(run, 1, 'OpenCode Console', console),
+        isTrue,
+      );
+      expect(workflowRunMatchesChat(run, 1, 'Console', console), isTrue);
+      expect(workflowRunMatchesChat(run, 1, '', console), isTrue);
+    });
+
+    test('falls back to the chat number when the title has no keyword', () {
+      expect(
+        workflowRunMatchesChat(_run(sonora), 2, 'Renamed chat', console),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(_run(android), 3, 'Renamed chat', console),
+        isTrue,
+      );
+    });
+
+    test('is case-insensitive', () {
+      expect(
+        workflowRunMatchesChat(
+          _run('DDERTMO/SONORA'),
+          2,
+          'SONORA CHAT',
+          console,
+        ),
+        isTrue,
+      );
+    });
+
+    test('unknown repos and chats match nothing', () {
+      final other = _run('someone/else');
+      for (final number in [1, 2, 3]) {
+        expect(workflowRunMatchesChat(other, number, '', console), isFalse);
+      }
+      expect(
+        workflowRunMatchesChat(_run(console), 4, 'Console', console),
+        isFalse,
+      );
+      expect(
+        workflowRunMatchesChat(_run(sonora), 0, 'Sonora chat', console),
+        isFalse,
+      );
+    });
+
+    test('uses the passed-in console slug, not a hardcoded one', () {
+      expect(
+        workflowRunMatchesChat(
+          _run('acme/my-console'),
+          1,
+          'Console',
+          'acme/my-console',
+        ),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(_run(console), 1, 'Console', 'acme/my-console'),
+        isFalse,
+      );
     });
   });
 }

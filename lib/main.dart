@@ -250,6 +250,43 @@ WorkflowRunInfo? parseWorkflowRun(dynamic item, String repoSlug) {
   );
 }
 
+/// Whether a workflow run belongs to an Inbox CHATS chip.
+///
+/// The Actions API payload has no chat/issue link, so attribution is by repo
+/// slug. Chat numbers are the primary mapping (1 = console, 2 = Sonora,
+/// 3 = OC Console Android); the chat title only refines it, with "android"
+/// checked before the generic "console". Unknown chats/repos match nothing.
+bool workflowRunMatchesChat(
+  WorkflowRunInfo run,
+  int chatNumber,
+  String chatTitle,
+  String consoleSlug,
+) {
+  switch (chatNumber) {
+    case 1:
+    case 2:
+    case 3:
+      break;
+    default:
+      return false;
+  }
+  final byNumber = switch (chatNumber) {
+    1 => consoleSlug,
+    2 => 'ddertmo/sonora',
+    _ => 'ddertmo/oc-console-android',
+  };
+  final title = chatTitle.toLowerCase();
+  var slug = byNumber;
+  if (title.contains('android')) {
+    slug = 'ddertmo/oc-console-android';
+  } else if (title.contains('sonora')) {
+    slug = 'ddertmo/sonora';
+  } else if (title.contains('console')) {
+    slug = consoleSlug;
+  }
+  return run.repoSlug.toLowerCase() == slug.toLowerCase();
+}
+
 /// `https://github.com/owner/repo/actions/runs/123` -> (slug, 123).
 /// Lets reply cards open run details in-app instead of the browser.
 ({String slug, int id})? parseWorkflowRunUrl(String url) {
@@ -466,6 +503,9 @@ class _ConsolePageState extends State<ConsolePage> {
   DateTime? _lastSync;
   String _taskMode = 'task'; // 'task' (execute) or 'chat' (assistant Q&A)
   String _statusFilter = 'all'; // all | chat | task | runs | failed
+  // CHATS chip filtering of WORKFLOW RUNS. null = all chats. Kept separate
+  // from _issueNumber so filtering never disturbs the reply thread.
+  int? _runChatFilter;
 
   String _accessToken = '';
   String? _refreshToken;
@@ -1615,8 +1655,9 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   /// Loads recent runs for the Inbox: all workflows in the console repo
-  /// (OC Chat / OpenCode Console) plus the configured build workflow in
-  /// the build repo. Best-effort: failures just leave the list unchanged.
+  /// (OC Chat / OpenCode Console) plus all-workflow runs from every known
+  /// build repo, so each CHATS chip can filter its own runs. Best-effort:
+  /// a failed/empty repo is simply skipped and the rest still show.
   Future<void> _refreshRuns() async {
     if (_refreshingRuns || !_connected) return;
     _refreshingRuns = true;
@@ -1631,16 +1672,19 @@ class _ConsolePageState extends State<ConsolePage> {
       for (final run in consoleRuns) {
         byKey['${run.repoSlug}#${run.id}'] = run;
       }
-      final buildWorkflow = _buildWorkflow.trim();
-      if (buildWorkflow.isNotEmpty) {
-        final buildRuns = await _fetchRunsFrom(
+      // The console repo is already loaded above. Fetch the same all-workflow
+      // URL shape for every other known build repo (not just the currently
+      // selected one) so #2/#3 runs are present even when #1 is selected.
+      final otherRepos = <String>{_buildSlug, ..._repoOptions}..remove(_slug);
+      for (final slug in otherRepos) {
+        if (slug.isEmpty) continue;
+        final runs = await _fetchRunsFrom(
           Uri.parse(
-            'https://api.github.com/repos/$_buildSlug'
-            '/actions/workflows/$buildWorkflow/runs?per_page=10',
+            'https://api.github.com/repos/$slug/actions/runs?per_page=10',
           ),
-          _buildSlug,
+          slug,
         );
-        for (final run in buildRuns) {
+        for (final run in runs) {
           byKey['${run.repoSlug}#${run.id}'] = run;
         }
       }
@@ -3829,14 +3873,16 @@ class _ConsolePageState extends State<ConsolePage> {
                 ChoiceChip(
                   label: Text(entry.$2),
                   selected: _statusFilter == entry.$1,
-                  onSelected: (_) => setState(() => _statusFilter = entry.$1),
+                  onSelected: (_) => setState(() {
+                    _statusFilter = entry.$1;
+                    // "All" resets every filter, including the chat chip.
+                    if (entry.$1 == 'all') _runChatFilter = null;
+                  }),
                 ),
             ],
           ),
           const SizedBox(height: 10),
-          if (_statusFilter != 'runs' && _statusFilter != 'failed') ...[
-            _buildChatSwitcher(),
-          ],
+          _buildChatSwitcher(),
           if (_statusFilter == 'all' ||
               _statusFilter == 'runs' ||
               _statusFilter == 'failed') ...[
@@ -3852,17 +3898,33 @@ class _ConsolePageState extends State<ConsolePage> {
             const SizedBox(height: 8),
             Builder(
               builder: (context) {
+                final chatFilter = _runChatFilter;
+                String chatTitleFor(int number) => _issueOptions.firstWhere(
+                      (o) => o.number == number,
+                      orElse: () => (number: number, title: ''),
+                    ).title;
                 final filteredRuns = _runs.where((r) {
+                  if (chatFilter != null &&
+                      !workflowRunMatchesChat(
+                        r,
+                        chatFilter,
+                        chatTitleFor(chatFilter),
+                        _slug,
+                      )) {
+                    return false;
+                  }
                   if (_statusFilter == 'failed') return r.isFailure;
                   return true;
                 }).toList();
                 if (filteredRuns.isEmpty) {
-                  return const Card(
+                  return Card(
                     child: Padding(
-                      padding: EdgeInsets.all(16),
+                      padding: const EdgeInsets.all(16),
                       child: Text(
-                        'No workflow runs loaded yet. Pull down to refresh.',
-                        style: TextStyle(
+                        chatFilter != null
+                            ? 'No runs for this chat yet. Tap All to see every chat.'
+                            : 'No workflow runs loaded yet. Pull down to refresh.',
+                        style: const TextStyle(
                           color: _muted,
                           fontSize: 13,
                           height: 1.5,
@@ -3940,7 +4002,8 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   /// Tappable chat channels (#1, #2, #3…) so switching threads happens
-  /// here in the Inbox instead of in Menu settings.
+  /// here in the Inbox instead of in Menu settings. The selected chip also
+  /// filters WORKFLOW RUNS; tap it again (or All chats) to clear the filter.
   Widget _buildChatSwitcher() {
     final options = _issueOptions.any((o) => o.number == _issueNumber)
         ? _issueOptions
@@ -3962,6 +4025,11 @@ class _ConsolePageState extends State<ConsolePage> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            ChoiceChip(
+              label: const Text('All chats'),
+              selected: _runChatFilter == null,
+              onSelected: (_) => setState(() => _runChatFilter = null),
+            ),
             for (final option in options)
               ChoiceChip(
                 label: ConstrainedBox(
@@ -3972,8 +4040,20 @@ class _ConsolePageState extends State<ConsolePage> {
                     overflow: TextOverflow.ellipsis,
                   ),
                 ),
-                selected: option.number == _issueNumber,
-                onSelected: (_) => _selectChatIssue(option.number),
+                selected: _runChatFilter == option.number,
+                onSelected: (_) {
+                  // Ignore the bool: re-tapping the selected chip clears it.
+                  setState(() {
+                    _runChatFilter = _runChatFilter == option.number
+                        ? null
+                        : option.number;
+                  });
+                  // Filtering never disturbs the reply thread, but tapping a
+                  // different chat still switches it as before.
+                  if (option.number != _issueNumber) {
+                    unawaited(_selectChatIssue(option.number));
+                  }
+                },
               ),
           ],
         ),
