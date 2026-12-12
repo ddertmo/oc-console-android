@@ -133,16 +133,30 @@ class OcConsoleApp extends StatelessWidget {
   }
 }
 
+class _BuildInfo {
+  const _BuildInfo({required this.status, this.conclusion, this.url});
+
+  final String status;
+  final String? conclusion;
+  final String? url;
+}
+
 class _Reply {
   const _Reply({
     required this.body,
     required this.url,
     required this.created,
+    required this.id,
+    required this.author,
+    required this.isMine,
   });
 
   final String body;
   final String url;
   final DateTime? created;
+  final int id;
+  final String author;
+  final bool isMine;
 
   bool get isAck => body.contains('Working on it');
   bool get isDone => body.contains('✅') || body.contains('Done');
@@ -177,6 +191,10 @@ class _ConsolePageState extends State<ConsolePage> {
   final _repo = TextEditingController(text: 'opencode-console');
   final _issue = TextEditingController(text: '1');
   final _task = TextEditingController();
+  final _commandController = TextEditingController(text: '/oc');
+  final _workflowController = TextEditingController(text: 'build-apk.yml');
+  final _tagController = TextEditingController(text: 'apk-latest');
+  final _assetController = TextEditingController(text: 'Sonora-latest.apk');
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
 
@@ -192,6 +210,34 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _statusIsError = false;
   String? _status;
   String? _sentCommentUrl;
+
+  // Bottom-navigation tabs: 0 Task, 1 Status, 2 Profile, 3 Menu.
+  int _tab = 0;
+
+  // Universal settings (Menu tab).
+  bool _autoMerge = true;
+  String _commandPrefix = '/oc';
+  String _buildWorkflow = 'build-apk.yml';
+  String _releaseTag = 'apk-latest';
+  String _apkAsset = 'Sonora-latest.apk';
+  final List<String> _repoOptions = [
+    'ddertmo/opencode-console',
+    'ddertmo/sonora',
+    'ddertmo/oc-console-android',
+  ];
+  bool _reposLoading = false;
+  String? _repoError;
+
+  // History deletion is local-only: hidden IDs never show again on this phone.
+  final Set<int> _hiddenIds = {};
+
+  // Auto-merge / build tracking, keyed by pull-request URL.
+  final Set<String> _mergedPrs = {};
+  final Map<String, String> _mergeTimes = {};
+  final Map<String, String> _mergeErrors = {};
+  final Set<String> _mergingPrs = {};
+  final Map<String, _BuildInfo> _buildByPr = {};
+  bool _pollingBuilds = false;
 
   String _accessToken = '';
   String? _refreshToken;
@@ -219,6 +265,10 @@ class _ConsolePageState extends State<ConsolePage> {
     _repo.dispose();
     _issue.dispose();
     _task.dispose();
+    _commandController.dispose();
+    _workflowController.dispose();
+    _tagController.dispose();
+    _assetController.dispose();
     super.dispose();
   }
 
@@ -227,6 +277,32 @@ class _ConsolePageState extends State<ConsolePage> {
     _owner.text = prefs.getString('owner') ?? 'ddertmo';
     _repo.text = prefs.getString('repo') ?? 'opencode-console';
     _issue.text = prefs.getString('issue') ?? '1';
+    _commandController.text = prefs.getString('command_prefix') ?? '/oc';
+    _commandPrefix = _commandController.text.trim().isEmpty
+        ? '/oc'
+        : _commandController.text.trim();
+    _workflowController.text =
+        prefs.getString('build_workflow') ?? 'build-apk.yml';
+    _buildWorkflow = _workflowController.text.trim();
+    _tagController.text = prefs.getString('release_tag') ?? 'apk-latest';
+    _releaseTag = _tagController.text.trim();
+    _assetController.text =
+        prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
+    _apkAsset = _assetController.text.trim();
+    _autoMerge = prefs.getBool('auto_merge') ?? true;
+    _hiddenIds.addAll(prefs.getStringList('hidden_comment_ids') ?? []);
+    _mergedPrs.addAll(prefs.getStringList('merged_prs') ?? []);
+    final mergeTimesText = prefs.getString('merge_times');
+    if (mergeTimesText != null) {
+      try {
+        final decoded = jsonDecode(mergeTimesText) as Map;
+        _mergeTimes.addAll(
+          decoded.map((k, v) => MapEntry(k.toString(), v.toString())),
+        );
+      } catch (_) {}
+    }
+    final slug = '${_owner.text.trim()}/${_repo.text.trim()}';
+    if (!_repoOptions.contains(slug)) _repoOptions.insert(0, slug);
 
     // Non-sensitive profile cache for instant display on startup.
     final cachedLogin = prefs.getString('gh_login');
@@ -262,6 +338,7 @@ class _ConsolePageState extends State<ConsolePage> {
       if (!mounted || !_connected) return;
       _startPolling();
       await _refreshReplies();
+      _loadRepoOptions();
     }
   }
 
@@ -270,6 +347,21 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setString('owner', _owner.text.trim());
     await prefs.setString('repo', _repo.text.trim());
     await prefs.setString('issue', _issue.text.trim());
+
+    var prefix = _commandController.text.trim().split(RegExp(r'\s+')).first;
+    if (prefix.isEmpty) prefix = '/oc';
+    if (!prefix.startsWith('/')) prefix = '/$prefix';
+    _commandController.text = prefix;
+    _commandPrefix = prefix;
+    await prefs.setString('command_prefix', prefix);
+
+    _buildWorkflow = _workflowController.text.trim();
+    await prefs.setString('build_workflow', _buildWorkflow);
+    _releaseTag = _tagController.text.trim();
+    await prefs.setString('release_tag', _releaseTag);
+    _apkAsset = _assetController.text.trim();
+    await prefs.setString('apk_asset', _apkAsset);
+    await prefs.setBool('auto_merge', _autoMerge);
   }
 
   void _startPolling() {
@@ -515,6 +607,7 @@ class _ConsolePageState extends State<ConsolePage> {
       if (ok) {
         _startPolling();
         await _refreshReplies();
+        _loadRepoOptions();
       }
     } finally {
       if (mounted) setState(() => _connecting = false);
@@ -628,7 +721,7 @@ class _ConsolePageState extends State<ConsolePage> {
       }
 
       _setStatus('Sending task to OpenCode...');
-      final body = StringBuffer('/oc ')
+      final body = StringBuffer('$_commandPrefix ')
         ..writeln(task)
         ..writeln();
       if (imageUrls.isNotEmpty) {
@@ -660,6 +753,7 @@ class _ConsolePageState extends State<ConsolePage> {
         _sentCommentUrl = data['html_url']?.toString();
         _task.clear();
         _images.clear();
+        _tab = 1; // jump to Status to watch it progress
       });
 
       final warning = uploadErrors.isEmpty
@@ -704,9 +798,12 @@ class _ConsolePageState extends State<ConsolePage> {
       for (final item in list) {
         if (item is! Map) continue;
         final user = ((item['user'] as Map?)?['login'] ?? '').toString();
-        if (!user.contains('github-actions') && !user.contains('opencode')) {
-          continue;
-        }
+        final isMine = _login != null && user == _login;
+        final isBot =
+            user.contains('github-actions') || user.contains('opencode');
+        if (!isMine && !isBot) continue;
+        final commentId = (item['id'] as num?)?.toInt() ?? 0;
+        if (_hiddenIds.contains(commentId)) continue;
         final created =
             DateTime.tryParse((item['created_at'] ?? '').toString())?.toLocal();
         parsed.add(
@@ -714,6 +811,9 @@ class _ConsolePageState extends State<ConsolePage> {
             body: (item['body'] ?? '').toString(),
             url: (item['html_url'] ?? '').toString(),
             created: created,
+            id: commentId,
+            author: user,
+            isMine: isMine,
           ),
         );
       }
@@ -724,8 +824,25 @@ class _ConsolePageState extends State<ConsolePage> {
       setState(() {
         _replies
           ..clear()
-          ..addAll(parsed.take(6));
+          ..addAll(parsed.take(30));
       });
+
+      // Auto-merge finished pull requests (Menu toggle, on by default),
+      // then refresh build progress for anything already merged.
+      if (_autoMerge && _connected) {
+        for (final reply in parsed) {
+          final pr = reply.prUrl;
+          if (!reply.isMine &&
+              reply.isDone &&
+              pr != null &&
+              !_mergedPrs.contains(pr) &&
+              !_mergingPrs.contains(pr) &&
+              !_mergeErrors.containsKey(pr)) {
+            _mergePr(pr, automatic: true);
+          }
+        }
+      }
+      await _pollBuilds();
       if (manual) {
         _setStatus(
           parsed.isEmpty
@@ -740,15 +857,6 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
-  String _shortBody(String value) {
-    var text = value
-        .replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '')
-        .replaceAll(RegExp(r'\n{3,}'), '\n\n')
-        .trim();
-    if (text.length > 1100) text = '${text.substring(0, 1100)}…';
-    return text;
-  }
-
   String _ago(DateTime? time) {
     if (time == null) return '';
     final diff = DateTime.now().difference(time);
@@ -760,21 +868,105 @@ class _ConsolePageState extends State<ConsolePage> {
 
   @override
   Widget build(BuildContext context) {
+    final hasWorking = _replies.any((r) => !r.isMine && r.isAck);
     return Scaffold(
       body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+        child: IndexedStack(
+          index: _tab,
           children: [
-            _buildHeader(),
-            const SizedBox(height: 18),
-            _buildComposer(),
-            const SizedBox(height: 14),
-            _buildConnection(),
-            const SizedBox(height: 14),
-            _buildActivity(),
-            const SizedBox(height: 18),
-            _buildFooter(),
+            ListView(
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+              children: [
+                _buildHeader(),
+                const SizedBox(height: 18),
+                _buildComposer(),
+                _buildWorkingBanner(),
+              ],
+            ),
+            _buildStatusTab(),
+            ListView(
+              padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+              children: [
+                const Text(
+                  'Profile',
+                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+                ),
+                const SizedBox(height: 14),
+                _buildConnection(),
+              ],
+            ),
+            _buildMenuTab(),
           ],
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (index) => setState(() => _tab = index),
+        destinations: [
+          const NavigationDestination(
+            icon: Icon(Icons.edit_note),
+            label: 'Task',
+          ),
+          NavigationDestination(
+            icon: Badge(
+              isLabelVisible: hasWorking,
+              child: const Icon(Icons.bolt),
+            ),
+            label: 'Status',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.person_outline),
+            label: 'Profile',
+          ),
+          const NavigationDestination(
+            icon: Icon(Icons.menu),
+            label: 'Menu',
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildWorkingBanner() {
+    final working =
+        _replies.where((r) => !r.isMine && r.isAck).toList(growable: false);
+    if (working.isEmpty) return const SizedBox.shrink();
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: InkWell(
+        borderRadius: BorderRadius.circular(14),
+        onTap: () => setState(() => _tab = 1),
+        child: Container(
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: _amber.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(14),
+            border: Border.all(color: _amber.withValues(alpha: 0.35)),
+          ),
+          child: Row(
+            children: [
+              const SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  color: _amber,
+                  strokeWidth: 2.2,
+                ),
+              ),
+              const SizedBox(width: 10),
+              const Expanded(
+                child: Text(
+                  'Working on a task — tap to watch progress',
+                  style: TextStyle(
+                    color: _amber,
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const Icon(Icons.chevron_right, color: _amber, size: 18),
+            ],
+          ),
         ),
       ),
     );
@@ -1116,173 +1308,662 @@ class _ConsolePageState extends State<ConsolePage> {
                 child: const Text('Disconnect GitHub'),
               ),
             ],
-            const SizedBox(height: 6),
-            _buildAdvancedSettings(),
-          ],
+            ],
         ),
       ),
     );
   }
 
-  Widget _buildAdvancedSettings() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+  Future<void> _loadRepoOptions({bool showStatus = false}) async {
+    if (!_connected || _reposLoading) return;
+    setState(() {
+      _reposLoading = true;
+      _repoError = null;
+    });
+    try {
+      final res = await _authedGet(
+        Uri.parse(
+          'https://api.github.com/user/repos?per_page=100&type=owner&sort=updated',
+        ),
+      );
+      if (res.statusCode != 200) {
+        if (mounted) {
+          setState(
+            () => _repoError =
+                'Could not load your repositories (${res.statusCode}).',
+          );
+        }
+        if (showStatus) {
+          _setStatus(
+            'Could not load repositories (${res.statusCode}).',
+            error: true,
+          );
+        }
+        return;
+      }
+      final list = (jsonDecode(res.body) as List).cast<dynamic>();
+      final names = <String>[];
+      for (final item in list) {
+        if (item is! Map) continue;
+        final full = (item['full_name'] ?? '').toString();
+        if (full.contains('/')) names.add(full);
+      }
+      if (names.isNotEmpty) {
+        if (!names.contains(_slug)) names.insert(0, _slug);
+        _repoOptions
+          ..clear()
+          ..addAll(names);
+      }
+      if (mounted) setState(() {});
+    } catch (e) {
+      if (mounted) {
+        setState(() => _repoError = 'Could not load your repositories.');
+      }
+      if (showStatus) {
+        _setStatus('Could not load repositories: $e', error: true);
+      }
+    } finally {
+      if (mounted) setState(() => _reposLoading = false);
+    }
+  }
+
+  Widget _buildMenuTab() {
+    final slug = _slug;
+    final options =
+        _repoOptions.contains(slug) ? _repoOptions : [slug, ..._repoOptions];
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
       children: [
-        Align(
-          alignment: Alignment.centerLeft,
-          child: TextButton.icon(
-            onPressed: () => setState(() => _showAdvanced = !_showAdvanced),
-            icon: Icon(
-              _showAdvanced ? Icons.expand_less : Icons.expand_more,
-              size: 18,
+        const Text(
+          'Menu',
+          style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+        ),
+        const SizedBox(height: 14),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Target repository',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'Where your tasks are sent. Pick from the list — no typing mistakes.',
+                  style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: DropdownButton<String>(
+                        value: options.contains(slug)
+                            ? slug
+                            : options.first,
+                        isExpanded: true,
+                        underline: Container(
+                          height: 1,
+                          color: _border,
+                        ),
+                        items: [
+                          for (final name in options)
+                            DropdownMenuItem(
+                              value: name,
+                              child: Text(
+                                name,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                        ],
+                        onChanged: _reposLoading
+                            ? null
+                            : (value) async {
+                                if (value == null) return;
+                                final parts = value.split('/');
+                                if (parts.length == 2) {
+                                  _owner.text = parts[0];
+                                  _repo.text = parts[1];
+                                }
+                                await _save();
+                                if (!mounted) return;
+                                setState(() {});
+                                _setStatus('Repository set to $value');
+                                await _refreshReplies(manual: true);
+                              },
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: 'Refresh repositories',
+                      onPressed:
+                          _reposLoading ? null : () => _loadRepoOptions(showStatus: true),
+                      icon: _reposLoading
+                          ? const SizedBox(
+                              width: 18,
+                              height: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : const Icon(Icons.refresh, size: 20),
+                    ),
+                  ],
+                ),
+                if (_repoError != null) ...[
+                  const SizedBox(height: 6),
+                  Text(
+                    _repoError!,
+                    style: const TextStyle(color: _red, fontSize: 12),
+                  ),
+                ],
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      flex: 2,
+                      child: TextField(
+                        controller: _owner,
+                        autocorrect: false,
+                        decoration: const InputDecoration(labelText: 'Owner'),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _issue,
+                        keyboardType: TextInputType.number,
+                        decoration:
+                            const InputDecoration(labelText: 'Issue number'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _commandController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: const InputDecoration(
+                    labelText: 'Command prefix',
+                    hintText: '/oc',
+                  ),
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('Auto-merge pull requests'),
+                  subtitle: const Text(
+                    'When the bot finishes with a pull request, merge it '
+                    'right here and track the build — no GitHub visit needed.',
+                    style: TextStyle(color: _muted, fontSize: 12),
+                  ),
+                  value: _autoMerge,
+                  onChanged: (value) async {
+                    setState(() => _autoMerge = value);
+                    await _save();
+                    if (!mounted) return;
+                    setState(() {});
+                    if (value) await _refreshReplies();
+                  },
+                ),
+                const Divider(height: 20),
+                const Text(
+                  'Build tracking',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 4),
+                const Text(
+                  'For app repositories. For websites/other tasks, clear the APK file name.',
+                  style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: _workflowController,
+                  autocorrect: false,
+                  enableSuggestions: false,
+                  decoration: const InputDecoration(
+                    labelText: 'Build workflow file',
+                    hintText: 'build-apk.yml',
+                  ),
+                ),
+                const SizedBox(height: 10),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        controller: _tagController,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        decoration: const InputDecoration(
+                          labelText: 'Release tag',
+                          hintText: 'apk-latest',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 8),
+                    Expanded(
+                      child: TextField(
+                        controller: _assetController,
+                        autocorrect: false,
+                        enableSuggestions: false,
+                        decoration: const InputDecoration(
+                          labelText: 'APK file name',
+                          hintText: 'Sonora-latest.apk',
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 14),
+                Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton(
+                        onPressed: () async {
+                          await _save();
+                          _setStatus('Menu settings saved.');
+                          await _refreshReplies(manual: true);
+                        },
+                        child: const Text('Save settings'),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    OutlinedButton.icon(
+                      onPressed: () => _open(
+                        'https://github.com/$_slug/issues/$_issueNumber',
+                      ),
+                      icon: const Icon(Icons.open_in_new, size: 17),
+                      label: const Text('Issue'),
+                    ),
+                  ],
+                ),
+              ],
             ),
-            label: const Text('Advanced settings'),
           ),
         ),
-        if (_showAdvanced) ...[
-          const SizedBox(height: 4),
-          Row(
-            children: [
-              Expanded(
-                flex: 2,
-                child: TextField(
-                  controller: _owner,
-                  autocorrect: false,
-                  decoration: const InputDecoration(labelText: 'Owner'),
+        const SizedBox(height: 14),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                const Text(
+                  'Task history',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
                 ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                flex: 3,
-                child: TextField(
-                  controller: _repo,
-                  autocorrect: false,
-                  decoration: const InputDecoration(labelText: 'Repo'),
+                const SizedBox(height: 6),
+                const Text(
+                  'Deleting activity only hides it in this app on this phone. '
+                  'Tasks, replies, pull requests and builds on GitHub are never changed.',
+                  style: TextStyle(color: _muted, fontSize: 12.5, height: 1.5),
                 ),
+                const SizedBox(height: 12),
+                OutlinedButton.icon(
+                  onPressed: _replies.isEmpty ? null : _clearAllActivity,
+                  icon: const Icon(Icons.delete_outline, size: 18),
+                  label: const Text('Clear all activity here'),
+                ),
+              ],
+            ),
+          ),
+        ),
+        const SizedBox(height: 18),
+        _buildFooter(),
+      ],
+    );
+  }
+
+  String _cleanBody(String value) {
+    var text = value.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
+    text = text.replaceAll(
+      RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
+      '',
+    );
+    text = text.replaceAll(RegExp(r'<[^>]+>'), '');
+    const skipExact = {'✅ Done', '❌ Failed', '⏳ Working on it...', '⏳ Working on it…'};
+    final lines = <String>[];
+    for (final raw in text.split('\n')) {
+      var line = raw.trim();
+      if (line.isEmpty) continue;
+      if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
+          .hasMatch(line)) {
+        continue;
+      }
+      if (RegExp(r'^https://github\.com/\S+/actions/runs/\d+\s*$')
+          .hasMatch(line)) {
+        continue;
+      }
+      if (RegExp(r'^https://github\.com/\S+/pull/\d+\s*$').hasMatch(line)) {
+        continue;
+      }
+      if (line.contains('/releases/download/')) continue;
+      line = line.replaceAll(
+        RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
+        '',
+      );
+      line = line.replaceAll(
+        RegExp(r'https://github\.com/\S+/pull/\d+'),
+        '',
+      );
+      line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
+      line = line.replaceAll('**', '').replaceAll('`', '');
+      line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
+      line = line.replaceAll(RegExp(r'[:\s]+$'), '');
+      if (line.isEmpty || skipExact.contains(line)) continue;
+      lines.add(line);
+    }
+    if (lines.isEmpty) return '';
+    // Strip the command that started the message ("/oc …" -> "…").
+    if (lines.first.startsWith('/')) {
+      final space = lines.first.indexOf(' ');
+      if (space > 0) {
+        lines[0] = lines.first.substring(space + 1).trim();
+      } else {
+        lines.removeAt(0);
+      }
+      lines.removeWhere((l) => l.isEmpty);
+      if (lines.isEmpty) return '';
+    }
+    var out = lines.join('\n');
+    if (out.length > 700) out = '${out.substring(0, 700)}…';
+    return out;
+  }
+
+  Future<void> _deleteActivity(_Reply reply) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Delete this activity?'),
+        content: const Text(
+          'This only hides it in this app on this phone.\n\n'
+          'The task, replies, pull request and builds on GitHub are '
+          'NOT deleted or changed.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (reply.id != 0 && !_hiddenIds.contains(reply.id)) {
+      _hiddenIds.add(reply.id);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'hidden_comment_ids',
+        _hiddenIds.toList(),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _replies.removeWhere(
+        (r) => reply.id != 0 ? r.id == reply.id : r.url == reply.url,
+      );
+    });
+  }
+
+  Future<void> _clearAllActivity() async {
+    if (_replies.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Clear all activity here?'),
+        content: const Text(
+          'This only hides your task history in this app on this phone.\n\n'
+          'Everything on GitHub — tasks, replies, pull requests and '
+          'builds — stays exactly as it is.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Clear here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    for (final reply in _replies) {
+      if (reply.id != 0) _hiddenIds.add(reply.id);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('hidden_comment_ids', _hiddenIds.toList());
+    if (!mounted) return;
+    setState(_replies.clear);
+  }
+
+  String _releaseDownloadUrl(String prUrl) {
+    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
+        .firstMatch(prUrl);
+    if (match == null) return prUrl;
+    final base = 'https://github.com/${match[1]}/${match[2]}';
+    if (_apkAsset.trim().isEmpty) return '$base/releases/latest';
+    return '$base/releases/download/$_releaseTag/$_apkAsset';
+  }
+
+  Future<void> _mergePr(String prUrl, {bool automatic = false}) async {
+    if (_mergingPrs.contains(prUrl) || _mergedPrs.contains(prUrl)) return;
+    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/(\d+)')
+        .firstMatch(prUrl);
+    if (match == null) return;
+    setState(() => _mergingPrs.add(prUrl));
+    try {
+      final res = await _authedPut(
+        Uri.parse(
+          'https://api.github.com/repos/${match[1]}/${match[2]}/pulls/${match[3]}/merge',
+        ),
+        jsonEncode({}),
+      );
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        _mergedPrs.add(prUrl);
+        _mergeTimes[prUrl] = DateTime.now().toUtc().toIso8601String();
+        _mergeErrors.remove(prUrl);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setStringList('merged_prs', _mergedPrs.toList());
+        await prefs.setString('merge_times', jsonEncode(_mergeTimes));
+        if (mounted) {
+          setState(() {});
+          _setStatus(
+            automatic
+                ? 'Pull request merged. Building…'
+                : 'Merged. Building…',
+          );
+        }
+        await _pollBuilds();
+      } else {
+        _mergeErrors[prUrl] =
+            'Merge failed (${res.statusCode}): ${_errorMessage(res)}';
+        if (mounted) setState(() {});
+      }
+    } catch (e) {
+      _mergeErrors[prUrl] = 'Merge failed: $e';
+      if (mounted) setState(() {});
+    } finally {
+      _mergingPrs.remove(prUrl);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _pollBuilds() async {
+    if (_pollingBuilds || _buildWorkflow.trim().isEmpty) return;
+    final pending = _mergedPrs
+        .where((u) => _buildByPr[u]?.status != 'completed')
+        .toList(growable: false);
+    if (pending.isEmpty) return;
+    _pollingBuilds = true;
+    try {
+      for (final prUrl in pending) {
+        final match =
+            RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
+                .firstMatch(prUrl);
+        if (match == null) continue;
+        final uri = Uri.parse(
+          'https://api.github.com/repos/${match[1]}/${match[2]}'
+          '/actions/workflows/${_buildWorkflow.trim()}/runs?per_page=5',
+        );
+        final res = await _authedGet(uri);
+        if (res.statusCode != 200) continue;
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final runs = (data['workflow_runs'] as List?) ?? const [];
+        final mergeTime = _mergeTimes[prUrl] == null
+            ? null
+            : DateTime.tryParse(_mergeTimes[prUrl]!);
+        Map? chosen;
+        for (final run in runs) {
+          if (run is! Map) continue;
+          final created =
+              DateTime.tryParse((run['created_at'] ?? '').toString());
+          if (mergeTime == null ||
+              created == null ||
+              !created.isBefore(
+                mergeTime.subtract(const Duration(minutes: 2)),
+              )) {
+            chosen = run;
+            break;
+          }
+        }
+        chosen ??= runs.whereType<Map>().isEmpty
+            ? null
+            : runs.whereType<Map>().first;
+        if (chosen != null) {
+          _buildByPr[prUrl] = _BuildInfo(
+            status: (chosen['status'] ?? '').toString(),
+            conclusion: chosen['conclusion']?.toString(),
+            url: (chosen['html_url'] ?? '').toString(),
+          );
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Build status is best-effort; the download buttons still work.
+    } finally {
+      _pollingBuilds = false;
+    }
+  }
+
+  Widget _buildStatusTab() {
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
+      children: [
+        Row(
+          children: [
+            const Icon(Icons.bolt, size: 22, color: _accent),
+            const SizedBox(width: 8),
+            const Text(
+              'Status',
+              style: TextStyle(fontSize: 24, fontWeight: FontWeight.w800),
+            ),
+            const Spacer(),
+            IconButton(
+              tooltip: 'Refresh',
+              onPressed: () => _refreshReplies(manual: true),
+              icon: const Icon(Icons.refresh, size: 20),
+            ),
+            if (_replies.isNotEmpty)
+              TextButton.icon(
+                onPressed: _clearAllActivity,
+                icon: const Icon(Icons.delete_outline, size: 17),
+                label: const Text('Clear'),
               ),
-            ],
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _issue,
-            keyboardType: TextInputType.number,
-            decoration: const InputDecoration(labelText: 'Issue number'),
-          ),
+          ],
+        ),
+        const SizedBox(height: 4),
+        const Text(
+          'Your tasks and the bot’s replies, newest first. '
+          'Delete only hides items here — GitHub is never changed.',
+          style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+        ),
+        if (_status != null) ...[
           const SizedBox(height: 12),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton(
-                  onPressed: () async {
-                    await _save();
-                    _setStatus('Settings saved.');
-                    await _refreshReplies(manual: true);
-                  },
-                  child: const Text('Save settings'),
-                ),
+          _buildStatus(),
+        ],
+        const SizedBox(height: 14),
+        if (_replies.isEmpty)
+          const Card(
+            child: Padding(
+              padding: EdgeInsets.all(16),
+              child: Text(
+                'No tasks yet. Send one from the Task tab and its progress '
+                'will appear here automatically.',
+                style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
               ),
-              const SizedBox(width: 10),
-              OutlinedButton.icon(
-                onPressed: () =>
-                    _open('https://github.com/$_slug/issues/$_issueNumber'),
-                icon: const Icon(Icons.open_in_new, size: 17),
-                label: const Text('Issue'),
-              ),
-            ],
+            ),
+          )
+        else
+          for (final reply in _replies) _buildReply(reply),
+        if (_sentCommentUrl != null) ...[
+          const SizedBox(height: 6),
+          Align(
+            alignment: Alignment.centerLeft,
+            child: TextButton.icon(
+              onPressed: () => _open(_sentCommentUrl!),
+              icon: const Icon(Icons.chat_bubble_outline, size: 16),
+              label: const Text('Open my last comment'),
+            ),
           ),
         ],
       ],
     );
   }
 
-  Widget _buildActivity() {
-    return Card(
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                const Icon(Icons.bolt, size: 20, color: _accent),
-                const SizedBox(width: 8),
-                const Text(
-                  'Activity',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-                ),
-                const Spacer(),
-                IconButton(
-                  tooltip: 'Refresh',
-                  onPressed: () => _refreshReplies(manual: true),
-                  icon: const Icon(Icons.refresh, size: 20),
-                ),
-              ],
-            ),
-            if (_replies.isEmpty)
-              const Padding(
-                padding: EdgeInsets.symmetric(vertical: 8),
-                child: Text(
-                  'No bot replies yet. Send a task and the “Working on it…” '
-                  'message will appear here automatically.',
-                  style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
-                ),
-              )
-            else
-              for (final reply in _replies) _buildReply(reply),
-            if (_sentCommentUrl != null) ...[
-              const SizedBox(height: 6),
-              Align(
-                alignment: Alignment.centerLeft,
-                child: TextButton.icon(
-                  onPressed: () => _open(_sentCommentUrl!),
-                  icon: const Icon(Icons.chat_bubble_outline, size: 16),
-                  label: const Text('Open my last comment'),
-                ),
-              ),
-            ],
-          ],
-        ),
-      ),
-    );
-  }
-
   Widget _buildReply(_Reply reply) {
-    final color = reply.isFailed
-        ? _red
-        : reply.isDone
-            ? _accent
-            : reply.isAck
-                ? _amber
-                : _blue;
-    final label = reply.isFailed
-        ? 'Failed'
-        : reply.isDone
-            ? 'Done'
-            : reply.isAck
-                ? 'Working on it'
-                : 'Bot reply';
-    final icon = reply.isFailed
-        ? Icons.error_outline
-        : reply.isDone
-            ? Icons.check_circle_outline
-            : reply.isAck
-                ? Icons.hourglass_top
-                : Icons.smart_toy_outlined;
+    final Color color;
+    final String label;
+    final IconData icon;
+    if (reply.isMine) {
+      color = _blue;
+      label = 'You';
+      icon = Icons.person_outline;
+    } else if (reply.isFailed) {
+      color = _red;
+      label = 'Failed';
+      icon = Icons.error_outline;
+    } else if (reply.isDone) {
+      color = _accent;
+      label = 'Done';
+      icon = Icons.check_circle_outline;
+    } else if (reply.isAck) {
+      color = _amber;
+      label = 'Working on it';
+      icon = Icons.hourglass_top;
+    } else {
+      color = _blue;
+      label = 'Bot reply';
+      icon = Icons.smart_toy_outlined;
+    }
+
+    final clean = _cleanBody(reply.body);
+    final pr = reply.prUrl;
+    final merged = pr != null && _mergedPrs.contains(pr);
+    final merging = pr != null && _mergingPrs.contains(pr);
+    final mergeError = pr == null ? null : _mergeErrors[pr];
+    final build = pr == null ? null : _buildByPr[pr];
 
     final links = <(String, String)>[
-      if (reply.prUrl != null) ('Merge PR', reply.prUrl!),
       if (reply.runUrl != null) ('View run', reply.runUrl!),
-      if (reply.apkUrl != null) ('Download APK', reply.apkUrl!),
+      if (reply.apkUrl != null && !merged) ('Download build', reply.apkUrl!),
       ('GitHub', reply.url),
     ];
 
     return Container(
       width: double.infinity,
-      margin: const EdgeInsets.only(top: 10),
-      padding: const EdgeInsets.all(12),
+      margin: const EdgeInsets.only(bottom: 12),
+      padding: const EdgeInsets.all(14),
       decoration: BoxDecoration(
         color: color.withValues(alpha: 0.055),
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(16),
         border: Border.all(color: color.withValues(alpha: 0.28)),
       ),
       child: Column(
@@ -1290,13 +1971,13 @@ class _ConsolePageState extends State<ConsolePage> {
         children: [
           Row(
             children: [
-              Icon(icon, size: 16, color: color),
+              Icon(icon, size: 17, color: color),
               const SizedBox(width: 6),
               Text(
                 label,
                 style: TextStyle(
                   color: color,
-                  fontSize: 12.5,
+                  fontSize: 13,
                   fontWeight: FontWeight.w700,
                 ),
               ),
@@ -1305,20 +1986,132 @@ class _ConsolePageState extends State<ConsolePage> {
                 _ago(reply.created),
                 style: const TextStyle(color: _muted, fontSize: 11),
               ),
+              IconButton(
+                tooltip: 'Delete activity',
+                visualDensity: VisualDensity.compact,
+                onPressed: () => _deleteActivity(reply),
+                icon: const Icon(
+                  Icons.delete_outline,
+                  size: 18,
+                  color: _muted,
+                ),
+              ),
             ],
           ),
-          const SizedBox(height: 8),
-          Text(
-            _shortBody(reply.body),
-            maxLines: 10,
-            overflow: TextOverflow.ellipsis,
-            style: const TextStyle(
-              fontFamily: 'monospace',
-              fontSize: 11.5,
-              height: 1.5,
-              color: Color(0xFFC9D1D9),
+          if (clean.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              clean,
+              style: const TextStyle(
+                fontSize: 13,
+                height: 1.55,
+                color: Color(0xFFC9D1D9),
+              ),
             ),
-          ),
+          ],
+          if (!reply.isMine && pr != null) ...[
+            const SizedBox(height: 10),
+            if (merged)
+              Row(
+                children: [
+                  const Icon(Icons.check_circle, size: 18, color: _accent),
+                  const SizedBox(width: 6),
+                  const Text(
+                    'Merged',
+                    style: TextStyle(
+                      color: _accent,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              )
+            else
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  FilledButton.icon(
+                    onPressed: merging
+                        ? null
+                        : () {
+                            _mergeErrors.remove(pr);
+                            _mergePr(pr);
+                          },
+                    icon: merging
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.merge_type, size: 18),
+                    label: Text(merging ? 'Merging…' : 'Merge PR'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _open(pr),
+                    icon: const Icon(Icons.open_in_new, size: 16),
+                    label: const Text('View PR'),
+                  ),
+                ],
+              ),
+            if (merged) ...[
+              const SizedBox(height: 8),
+              if (build != null && build.status != 'completed')
+                const Row(
+                  children: [
+                    SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                    SizedBox(width: 8),
+                    Text(
+                      'Building…',
+                      style: TextStyle(color: _amber, fontSize: 13),
+                    ),
+                  ],
+                )
+              else if (build != null && build.conclusion == 'success')
+                FilledButton.icon(
+                  onPressed: () => _open(_releaseDownloadUrl(pr)),
+                  icon: const Icon(Icons.download, size: 18),
+                  label: Text(
+                    _apkAsset.trim().isEmpty
+                        ? 'Open latest release'
+                        : 'Download APK',
+                  ),
+                )
+              else if (build != null && build.status == 'completed')
+                Wrap(
+                  spacing: 8,
+                  children: [
+                    const Text(
+                      'Build failed',
+                      style: TextStyle(color: _red, fontSize: 13),
+                    ),
+                    if (build.url != null && build.url!.isNotEmpty)
+                      TextButton.icon(
+                        onPressed: () => _open(build.url!),
+                        icon: const Icon(Icons.open_in_new, size: 16),
+                        label: const Text('View build'),
+                      ),
+                  ],
+                )
+              else if (_apkAsset.trim().isNotEmpty)
+                OutlinedButton.icon(
+                  onPressed: () => _open(_releaseDownloadUrl(pr)),
+                  icon: const Icon(Icons.download, size: 18),
+                  label: const Text('Download latest build'),
+                ),
+            ],
+            if (mergeError != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                mergeError,
+                style: const TextStyle(color: _red, fontSize: 12, height: 1.5),
+              ),
+            ],
+          ],
           if (links.isNotEmpty) ...[
             const SizedBox(height: 4),
             Wrap(
@@ -1358,8 +2151,8 @@ class _ConsolePageState extends State<ConsolePage> {
         const Text(
           '1. Send the task + screenshots\n'
           '2. Bot plans, researches, reviews, then codes\n'
-          '3. You merge the pull request\n'
-          '4. The APK builds and appears below',
+          '3. Auto-merge (Menu toggle) or tap Merge PR in Status\n'
+          '4. The build runs and Download appears in Status',
           style: TextStyle(color: _muted, fontSize: 12.5, height: 1.6),
         ),
         const SizedBox(height: 12),
@@ -1375,10 +2168,14 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             TextButton.icon(
               onPressed: () => _open(
-                'https://github.com/ddertmo/sonora/releases/tag/apk-latest',
+                _apkAsset.trim().isEmpty
+                    ? 'https://github.com/$_slug/releases/latest'
+                    : 'https://github.com/$_slug/releases/download/$_releaseTag/$_apkAsset',
               ),
               icon: const Icon(Icons.android, size: 16),
-              label: const Text('Sonora APK'),
+              label: Text(
+                _apkAsset.trim().isEmpty ? 'Latest release' : 'Latest build',
+              ),
             ),
             TextButton.icon(
               onPressed: () =>
