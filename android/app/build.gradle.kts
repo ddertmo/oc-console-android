@@ -20,11 +20,6 @@ android {
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode
         versionName = flutter.versionName
-
-        // flutter_appauth redirect scheme for occonsole://auth callbacks.
-        manifestPlaceholders.putAll(
-            mapOf("appAuthRedirectScheme" to "occonsole"),
-        )
     }
 
     buildTypes {
