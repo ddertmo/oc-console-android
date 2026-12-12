@@ -47,9 +47,14 @@ access tokens) to fully revoke it.
 The app has four bottom tabs:
 
 - **Task** — type the task, attach screenshots, tap **Send to OpenCode**.
-  You jump to Status automatically to watch it progress.
+  You jump to Status automatically to watch it progress. Switch the
+  toggle to **Chat** to talk to the assistant instead: questions,
+  explanations and planning in conversation (no code changes, no PR);
+  quick-prompt chips are included.
 - **Status** — your messages and the bot's replies as chat-style history
-  (newest first), with live Working/Done/Failed states. **Delete** on any
+  (newest first), with live Working/Done/Failed/Assistant states.
+  The **+** button starts a new chat session (a fresh GitHub issue;
+  old chats stay saved on GitHub). **Delete** on any
   item (or **Clear** for all) only hides it in this app on this phone —
   GitHub keeps the task, replies, PRs and builds untouched. Done items
   with a pull request show **Merge PR** right here; after merging, build
@@ -70,10 +75,13 @@ The app has four bottom tabs:
 Chats are stored on GitHub as console-issue comments, not only on the
 phone: the bot keeps working on GitHub's cloud runners while the app is
 closed, and reopening the app (or pulling to refresh in Status) reloads
-the full history for the same GitHub account. There is no separate app
-account system — this app is for its owner only. (The bot backend in
-the private console repo currently targets Sonora; point the app at
-another repo once a console is set up there.)
+the full history for the same GitHub account. Chat-mode messages
+(`/oc [CHAT] …`) are answered by a fast read-only model pass in the
+console workflow — no plan/review/builder, no PR, no build — while Task
+mode keeps the full plan → review → code → PR flow. There is no
+separate app account system — this app is for its owner only. (The bot
+backend in the private console repo currently targets Sonora; point the
+app at another repo once a console is set up there.)
 
 1. Go to the **Task** tab, type a task (one bug or feature at a time).
 2. Tap **Screenshot** to attach up to 3 images — they are uploaded to the private

@@ -173,6 +173,7 @@ class _Reply {
   bool get isAck => body.contains('Working on it');
   bool get isDone => body.contains('✅') || body.contains('Done');
   bool get isFailed => body.contains('❌') || body.contains('Failed');
+  bool get isChat => body.trimLeft().startsWith('💬');
 
   String? get prUrl =>
       RegExp(r'https://github\.com/[^\s)>\]]+/pull/\d+').firstMatch(body)?.group(0);
@@ -283,6 +284,7 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _buildOptionsLoading = false;
   bool _installingWorkflow = false;
   DateTime? _lastSync;
+  String _taskMode = 'task'; // 'task' (execute) or 'chat' (assistant Q&A)
 
   String _accessToken = '';
   String? _refreshToken;
@@ -342,6 +344,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
     _projectType = prefs.getString('project_type') ?? 'android';
+    _taskMode = prefs.getString('task_mode') ?? 'task';
     _hiddenIds.addAll(
       (prefs.getStringList('hidden_comment_ids') ?? [])
           .map(int.tryParse)
@@ -430,6 +433,7 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setString('build_repo', _buildRepo.text.trim());
     await prefs.setBool('auto_merge', _autoMerge);
     await prefs.setString('project_type', _projectType);
+    await prefs.setString('task_mode', _taskMode);
   }
 
   void _startPolling() {
@@ -944,6 +948,68 @@ class _ConsolePageState extends State<ConsolePage> {
     return 'https://raw.githubusercontent.com/$_slug/HEAD/$path';
   }
 
+  Future<void> _startNewChat() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Start a new chat?'),
+        content: const Text(
+          'A fresh conversation starts in a new GitHub issue.\n\n'
+          'Old chats stay saved on GitHub — this app will show only the '
+          'new chat. Your token and settings don’t change.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('New chat'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted || !_connected) return;
+    try {
+      final res = await _authedPost(
+        Uri.parse('https://api.github.com/repos/$_slug/issues'),
+        jsonEncode({
+          'title':
+              'OC Console chat ${DateTime.now().toLocal().toString().split('.').first}',
+          'body': 'Chat session started from the OC Console app.',
+        }),
+      );
+      if (res.statusCode != 201) {
+        _setStatus(
+          'Could not start a new chat (${res.statusCode}): ${_errorMessage(res)}',
+          error: true,
+        );
+        return;
+      }
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final number = (data['number'] as num?)?.toInt();
+      if (number == null) {
+        _setStatus('Could not start a new chat. Please try again.', error: true);
+        return;
+      }
+      _issue.text = '$number';
+      await _save();
+      if (!mounted) return;
+      setState(() {
+        _replies.clear();
+        _sentCommentUrl = data['html_url']?.toString();
+        _tab = 1;
+      });
+      _setStatus('New chat started. Say hello in the Task tab (Chat mode).');
+      await _refreshReplies(manual: true);
+    } catch (e) {
+      _setStatus('Could not start a new chat: $e', error: true);
+    }
+  }
+
   Future<void> _send() async {
     FocusScope.of(context).unfocus();
     final task = _task.text.trim();
@@ -979,26 +1045,33 @@ class _ConsolePageState extends State<ConsolePage> {
       }
 
       _setStatus('Sending task to OpenCode...');
-      final typeLabel = switch (_projectType) {
-        'web' => 'Web project',
-        'desktop' => 'Desktop project',
-        'other' => 'Other project',
-        _ => 'Android app project',
-      };
-      final workflowName = _workflowController.text.trim();
-      final buildInstruction = workflowName.isEmpty
-          ? 'Project type: $typeLabel. Run the repo\'s existing tests/checks.'
-          : 'Project type: $typeLabel. Build workflow: $workflowName. '
-              'Follow existing patterns in this repo and make that workflow '
-              'pass (tests + build for this project type).';
-      final releaseLine = _apkAsset.trim().isEmpty
-          ? ''
-          : ' Release tag: $_releaseTag, asset: $_apkAsset.';
-      final body = StringBuffer('$_commandPrefix ')
-        ..writeln(task)
-        ..writeln()
-        ..writeln('$buildInstruction$releaseLine')
-        ..writeln();
+      final StringBuffer body;
+      if (_taskMode == 'chat') {
+        body = StringBuffer('$_commandPrefix [CHAT] ')
+          ..writeln(task)
+          ..writeln();
+      } else {
+        final typeLabel = switch (_projectType) {
+          'web' => 'Web project',
+          'desktop' => 'Desktop project',
+          'other' => 'Other project',
+          _ => 'Android app project',
+        };
+        final workflowName = _workflowController.text.trim();
+        final buildInstruction = workflowName.isEmpty
+            ? 'Project type: $typeLabel. Run the repo\'s existing tests/checks.'
+            : 'Project type: $typeLabel. Build workflow: $workflowName. '
+                'Follow existing patterns in this repo and make that workflow '
+                'pass (tests + build for this project type).';
+        final releaseLine = _apkAsset.trim().isEmpty
+            ? ''
+            : ' Release tag: $_releaseTag, asset: $_apkAsset.';
+        body = StringBuffer('$_commandPrefix ')
+          ..writeln(task)
+          ..writeln()
+          ..writeln('$buildInstruction$releaseLine')
+          ..writeln();
+      }
       if (imageUrls.isNotEmpty) {
         body.writeln('Screenshots:');
         for (final url in imageUrls) {
@@ -1300,21 +1373,54 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Widget _buildComposer() {
+    final isChat = _taskMode == 'chat';
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            const Row(
+            Row(
               children: [
-                Icon(Icons.edit_note, size: 20, color: _accent),
-                SizedBox(width: 8),
+                Icon(
+                  isChat ? Icons.chat_bubble_outline : Icons.edit_note,
+                  size: 20,
+                  color: _accent,
+                ),
+                const SizedBox(width: 8),
                 Text(
-                  'New task',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  isChat ? 'Chat with assistant' : 'New task',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
               ],
+            ),
+            const SizedBox(height: 12),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(
+                  value: 'task',
+                  label: Text('Task'),
+                  icon: Icon(Icons.edit_note, size: 16),
+                ),
+                ButtonSegment(
+                  value: 'chat',
+                  label: Text('Chat'),
+                  icon: Icon(Icons.chat_bubble_outline, size: 16),
+                ),
+              ],
+              selected: {_taskMode},
+              showSelectedIcon: false,
+              onSelectionChanged: (selection) async {
+                setState(() => _taskMode = selection.first);
+                await _save();
+                if (mounted) setState(() {});
+              },
+              style: SegmentedButton.styleFrom(
+                textStyle: const TextStyle(fontSize: 12),
+              ),
             ),
             const SizedBox(height: 12),
             TextField(
@@ -1322,11 +1428,33 @@ class _ConsolePageState extends State<ConsolePage> {
               minLines: 4,
               maxLines: 12,
               textCapitalization: TextCapitalization.sentences,
-              decoration: const InputDecoration(
-                hintText:
-                    'Describe the bug or feature. Example: the lyrics screen looks broken when there are no lyrics. Show “No lyrics found” instead.',
+              decoration: InputDecoration(
+                hintText: isChat
+                    ? 'Ask anything… e.g. help me fix the lyrics screen, or explain this screenshot'
+                    : 'Describe the bug or feature. Example: the lyrics screen looks broken when there are no lyrics. Show “No lyrics found” instead.',
               ),
             ),
+            if (isChat) ...[
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final prompt in const [
+                    'Help me fix a bug I found',
+                    'Explain this screenshot to me',
+                    'Help me plan a new feature',
+                    'What did my last task do?',
+                  ])
+                    ActionChip(
+                      label: Text(prompt),
+                      onPressed: _busy
+                          ? null
+                          : () => setState(() => _task.text = prompt),
+                    ),
+                ],
+              ),
+            ],
             const SizedBox(height: 12),
             if (_images.isNotEmpty)
               Padding(
@@ -1379,7 +1507,9 @@ class _ConsolePageState extends State<ConsolePage> {
                       ),
                     )
                   : const Icon(Icons.send_rounded, size: 19),
-              label: Text(_busy ? 'Working...' : 'Send to OpenCode'),
+              label: Text(
+                _busy ? 'Working...' : (isChat ? 'Send message' : 'Send to OpenCode'),
+              ),
             ),
             if (_status != null) ...[
               const SizedBox(height: 12),
@@ -1913,6 +2043,8 @@ class _ConsolePageState extends State<ConsolePage> {
             'on GitHub.\n\n'
             'The bot keeps working while this app is closed. Reopen the app '
             'and pull down to refresh — everything is still here.\n\n'
+            'Tip: in the Task tab switch to Chat mode to just ask the '
+            'assistant anything — it answers here, no code changes.\n\n'
             'Delete only hides an item on this phone; GitHub is never changed.',
       ),
       (
@@ -2716,6 +2848,11 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             const Spacer(),
             IconButton(
+              tooltip: 'New chat',
+              onPressed: _startNewChat,
+              icon: const Icon(Icons.add_comment_outlined, size: 20),
+            ),
+            IconButton(
               tooltip: 'Refresh',
               onPressed: () => _refreshReplies(manual: true),
               icon: const Icon(Icons.refresh, size: 20),
@@ -2783,6 +2920,10 @@ class _ConsolePageState extends State<ConsolePage> {
       color = _blue;
       label = 'You';
       icon = Icons.person_outline;
+    } else if (reply.isChat) {
+      color = _blue;
+      label = 'Assistant';
+      icon = Icons.chat_bubble_outline;
     } else if (reply.isFailed) {
       color = _red;
       label = 'Failed';
