@@ -3646,6 +3646,34 @@ class _ConsolePageState extends State<ConsolePage> {
     if (match == null) return;
     setState(() => _mergingPrs.add(prUrl));
     try {
+      try {
+        // Pre-check: a PR already merged server-side (e.g. auto-merge)
+        // would otherwise make the PUT below fail with a false error.
+        final prRes = await _authedGet(
+          Uri.parse(
+            'https://api.github.com/repos/${match[1]}/${match[2]}/pulls/${match.group(3)}',
+          ),
+        );
+        if (prRes.statusCode == 200) {
+          final data = jsonDecode(prRes.body) as Map<String, dynamic>;
+          if (data['merged'] == true) {
+            final at = data['merged_at'];
+            _mergedPrs.add(prUrl);
+            _mergeTimes[prUrl] ??= (at is String && at.isNotEmpty)
+                ? at
+                : DateTime.now().toUtc().toIso8601String();
+            _mergeErrors.remove(prUrl);
+            final prefs = await SharedPreferences.getInstance();
+            await prefs.setStringList('merged_prs', _mergedPrs.toList());
+            await prefs.setString('merge_times', jsonEncode(_mergeTimes));
+            if (mounted) setState(() {});
+            await _pollBuilds();
+            return;
+          }
+        }
+      } catch (_) {
+        // Pre-check is best-effort; the PUT below decides the outcome.
+      }
       final res = await _authedPut(
         Uri.parse(
           'https://api.github.com/repos/${match[1]}/${match[2]}/pulls/${match[3]}/merge',
