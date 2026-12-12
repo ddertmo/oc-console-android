@@ -11,8 +11,8 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:pinenacl/x25519.dart' show PublicKey;
-import 'package:pinenacl/public.dart' show SealedBox;
+import 'package:pinenacl/x25519.dart' show SealedBox, PublicKey;
+import 'package:pinenacl/api.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
