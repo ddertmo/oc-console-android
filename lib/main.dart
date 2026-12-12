@@ -11,7 +11,8 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
-import 'package:pinenacl/x25519.dart' as nacl;
+import 'package:pinenacl/x25519.dart' show PublicKey;
+import 'package:pinenacl/public.dart' show SealedBox;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -927,7 +928,7 @@ class _ConsolePageState extends State<ConsolePage> {
     if (keyId.isEmpty || publicKey.isEmpty) {
       throw Exception('Console repo secrets key was missing.');
     }
-    final sealed = nacl.SealedBox(nacl.PublicKey(base64Decode(publicKey)));
+    final sealed = SealedBox(PublicKey(base64Decode(publicKey)));
     final encrypted = sealed.encrypt(Uint8List.fromList(utf8.encode(_accessToken)));
     final putRes = await _authedPut(
       Uri.parse(
@@ -1094,17 +1095,15 @@ class _ConsolePageState extends State<ConsolePage> {
       // For non-Sonora repos the console workflow needs a push token.
       // Automatically save this app's connected token as the console
       // repo secret (one-time, idempotent) so the user doesn't have to.
+      String? botAccessWarning;
       if (_taskMode != 'chat' && _buildSlug != 'ddertmo/sonora') {
         _setStatus('Setting up bot access for $_buildSlug...');
         try {
           await _ensureConsoleRepoAccess(quiet: true);
         } catch (e) {
-          _setStatus(
-            'Could not auto-set bot access: $e\n\n'
-            'Open Menu → "Set up bot access" once, or add OC_TARGET_REPO_TOKEN secret in the console repo.',
-            error: true,
-          );
-          return;
+          // Don't block the task: Sonora uses deploy key, and the secret may
+          // already be set. The workflow will show a clear error if needed.
+          botAccessWarning = 'Bot access not auto-set ($e).';
         }
       }
 
@@ -1168,12 +1167,16 @@ class _ConsolePageState extends State<ConsolePage> {
         _tab = 1; // jump to Status to watch it progress
       });
 
-      final warning = uploadErrors.isEmpty
-          ? ''
-          : ' (Screenshots could not be uploaded: ${uploadErrors.first})';
+      final warnings = <String>[
+        if (botAccessWarning != null) botAccessWarning,
+        if (uploadErrors.isNotEmpty)
+          'Screenshots could not be uploaded: ${uploadErrors.first}',
+      ];
       _setStatus(
-        'Sent. The bot will reply “Working on it…” first, then post the result.$warning',
-        error: uploadErrors.isNotEmpty,
+        warnings.isEmpty
+            ? 'Sent. The bot will reply “Working on it…” first, then post the result.'
+            : 'Sent. The bot will reply “Working on it…” first, then post the result. (${warnings.join(' ')})',
+        error: warnings.isNotEmpty,
       );
 
       await _refreshReplies();
