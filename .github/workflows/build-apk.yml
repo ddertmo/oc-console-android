@@ -60,8 +60,18 @@ jobs:
       - name: Analyze (non-blocking)
         run: flutter analyze || true
 
+      - name: Test
+        run: flutter test
+
+      # GITHUB_DEVICE_CLIENT_ID is a public GitHub App client ID (not a
+      # secret). Empty = "Connect GitHub" shows the setup guide; the manual
+      # token fallback under Advanced settings still works. See README.
       - name: Build release APK
-        run: flutter build apk --release
+        run: |
+          flutter build apk --release \
+            --dart-define=GITHUB_CLIENT_ID="${{ vars.GITHUB_DEVICE_CLIENT_ID }}" \
+            --dart-define=GITHUB_AUTH_SCOPE="${{ vars.GITHUB_DEVICE_AUTH_SCOPE }}" \
+            --dart-define=GITHUB_DEVICE_REPOSITORY_ID="${{ vars.GITHUB_DEVICE_REPOSITORY_ID }}"
 
       - name: APK info
         run: |
