@@ -363,6 +363,52 @@ class RunJobInfo {
   final List<RunStepInfo> steps;
 }
 
+/// How many steps (across all jobs) are completed vs total, for the
+/// run-details progress bar. Pure helper (unit-testable).
+({int done, int total}) runStepCounts(List<RunJobInfo> jobs) {
+  var done = 0;
+  var total = 0;
+  for (final job in jobs) {
+    for (final step in job.steps) {
+      total++;
+      if (step.status == 'completed') done++;
+    }
+  }
+  return (done: done, total: total);
+}
+
+/// Hourglass that slowly rotates while a run/job/step is running, so
+/// progress in the Inbox and run details is visibly alive.
+class _AnimatedHourglass extends StatefulWidget {
+  const _AnimatedHourglass({required this.size, required this.color});
+
+  final double size;
+  final Color color;
+
+  @override
+  State<_AnimatedHourglass> createState() => _AnimatedHourglassState();
+}
+
+class _AnimatedHourglassState extends State<_AnimatedHourglass>
+    with SingleTickerProviderStateMixin {
+  late final AnimationController _controller = AnimationController(
+    vsync: this,
+    duration: const Duration(milliseconds: 1400),
+  )..repeat();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => RotationTransition(
+    turns: _controller,
+    child: Icon(Icons.hourglass_top, size: widget.size, color: widget.color),
+  );
+}
+
 /// Parses the `jobs` array from `GET .../actions/runs/{id}/jobs`.
 List<RunJobInfo> parseRunJobs(dynamic decoded) {
   if (decoded is! Map) return const [];
@@ -1837,6 +1883,16 @@ class _ConsolePageState extends State<ConsolePage> {
         : Icons.error_outline;
   }
 
+  /// Status icon that animates (spinning hourglass) while running and is a
+  /// plain check/error icon once completed.
+  Widget _statusIconWidget(String status, String? conclusion, double size) {
+    final color = _statusColor(status, conclusion);
+    if (status != 'completed') {
+      return _AnimatedHourglass(size: size, color: color);
+    }
+    return Icon(_statusIcon(status, conclusion), color: color, size: size);
+  }
+
   Future<void> _saveRunActions() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setStringList(
@@ -1959,11 +2015,7 @@ class _ConsolePageState extends State<ConsolePage> {
               children: [
                 Row(
                   children: [
-                    Icon(
-                      _statusIcon(run.status, run.conclusion),
-                      color: color,
-                      size: 22,
-                    ),
+                    _statusIconWidget(run.status, run.conclusion, 22),
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
@@ -1995,6 +2047,13 @@ class _ConsolePageState extends State<ConsolePage> {
                     fontWeight: FontWeight.w700,
                   ),
                 ),
+                if (!run.isCompleted) ...[
+                  const SizedBox(height: 10),
+                  LinearProgressIndicator(
+                    color: _amber,
+                    backgroundColor: _border,
+                  ),
+                ],
                 const SizedBox(height: 10),
                 StatefulBuilder(
                   builder: (context, setRowState) {
@@ -2090,17 +2149,27 @@ class _ConsolePageState extends State<ConsolePage> {
                         style: TextStyle(color: _muted, fontSize: 13),
                       );
                     }
+                    final counts = runStepCounts(jobs);
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (counts.total > 0) ...[
+                          LinearProgressIndicator(
+                            value: counts.done / counts.total,
+                            color: _accent,
+                            backgroundColor: _border,
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '${counts.done} of ${counts.total} steps done',
+                            style: const TextStyle(color: _muted, fontSize: 12),
+                          ),
+                          const SizedBox(height: 14),
+                        ],
                         for (final job in jobs) ...[
                           Row(
                             children: [
-                              Icon(
-                                _statusIcon(job.status, job.conclusion),
-                                size: 17,
-                                color: _statusColor(job.status, job.conclusion),
-                              ),
+                              _statusIconWidget(job.status, job.conclusion, 17),
                               const SizedBox(width: 8),
                               Expanded(
                                 child: Text(
@@ -2129,13 +2198,10 @@ class _ConsolePageState extends State<ConsolePage> {
                               padding: const EdgeInsets.only(left: 25, top: 6),
                               child: Row(
                                 children: [
-                                  Icon(
-                                    _statusIcon(step.status, step.conclusion),
-                                    size: 14,
-                                    color: _statusColor(
-                                      step.status,
-                                      step.conclusion,
-                                    ),
+                                  _statusIconWidget(
+                                    step.status,
+                                    step.conclusion,
+                                    14,
                                   ),
                                   const SizedBox(width: 8),
                                   Expanded(
@@ -4347,11 +4413,7 @@ class _ConsolePageState extends State<ConsolePage> {
           child: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Icon(
-                _statusIcon(run.status, run.conclusion),
-                color: color,
-                size: 20,
-              ),
+              _statusIconWidget(run.status, run.conclusion, 20),
               const SizedBox(width: 10),
               Expanded(
                 child: Column(
