@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart' as crypto;
 import 'package:flutter/material.dart';
@@ -10,6 +11,7 @@ import 'package:http/http.dart' as http;
 import 'package:image_picker/image_picker.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:pinenacl/x25519.dart' as nacl;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
@@ -899,6 +901,46 @@ class _ConsolePageState extends State<ConsolePage> {
     return res.body.length > 240 ? res.body.substring(0, 240) : res.body;
   }
 
+  Future<void> _ensureConsoleRepoAccess({bool quiet = false}) async {
+    // The console workflow needs a PAT to push to repos other than Sonora.
+    // We store the user's own connected token as an Actions secret in the
+    // private console repo (same token, private repo, owner-only).
+    if (!_connected) return;
+    final keyRes = await _authedGet(
+      Uri.parse(
+        'https://api.github.com/repos/$_slug/actions/secrets/public-key',
+      ),
+    );
+    if (keyRes.statusCode != 200) {
+      throw Exception(
+        'Could not read console repo secrets key (${keyRes.statusCode}): ${_errorMessage(keyRes)}',
+      );
+    }
+    final keyData = jsonDecode(keyRes.body) as Map<String, dynamic>;
+    final keyId = (keyData['key_id'] ?? '').toString();
+    final publicKey = (keyData['key'] ?? '').toString();
+    if (keyId.isEmpty || publicKey.isEmpty) {
+      throw Exception('Console repo secrets key was missing.');
+    }
+    final sealed = nacl.SealedBox(nacl.PublicKey(base64Decode(publicKey)));
+    final encrypted = sealed.encrypt(Uint8List.fromList(utf8.encode(_accessToken)));
+    final putRes = await _authedPut(
+      Uri.parse(
+        'https://api.github.com/repos/$_slug/actions/secrets/OC_TARGET_REPO_TOKEN',
+      ),
+      jsonEncode({
+        'encrypted_value': base64Encode(encrypted),
+        'key_id': keyId,
+      }),
+    );
+    if (putRes.statusCode != 201 && putRes.statusCode != 204) {
+      throw Exception(
+        'Could not save console secret (${putRes.statusCode}): ${_errorMessage(putRes)}',
+      );
+    }
+    if (!quiet) _setStatus('Bot access saved for $_buildSlug.');
+  }
+
   Future<void> _pickImages() async {
     if (_images.length >= 3) {
       _setStatus('You can attach up to 3 screenshots.', error: true);
@@ -1041,6 +1083,23 @@ class _ConsolePageState extends State<ConsolePage> {
           if (url != null) imageUrls.add(url);
         } catch (e) {
           uploadErrors.add('$e');
+        }
+      }
+
+      // For non-Sonora repos the console workflow needs a push token.
+      // Automatically save this app's connected token as the console
+      // repo secret (one-time, idempotent) so the user doesn't have to.
+      if (_taskMode != 'chat' && _buildSlug != 'ddertmo/sonora') {
+        _setStatus('Setting up bot access for $_buildSlug...');
+        try {
+          await _ensureConsoleRepoAccess(quiet: true);
+        } catch (e) {
+          _setStatus(
+            'Could not auto-set bot access: $e\n\n'
+            'Open Menu → "Set up bot access" once, or add OC_TARGET_REPO_TOKEN secret in the console repo.',
+            error: true,
+          );
+          return;
         }
       }
 
@@ -2281,6 +2340,24 @@ class _ConsolePageState extends State<ConsolePage> {
                         )
                       : const Icon(Icons.add_circle_outline, size: 18),
                   label: Text('Install ${template.fileName} in this repo'),
+                ),
+                const SizedBox(height: 8),
+                OutlinedButton.icon(
+                  onPressed: _busy
+                      ? null
+                      : () async {
+                          setState(() => _busy = true);
+                          try {
+                            await _ensureConsoleRepoAccess();
+                          } catch (e) {
+                            _setStatus('Could not set up bot access: $e',
+                                error: true);
+                          } finally {
+                            if (mounted) setState(() => _busy = false);
+                          }
+                        },
+                  icon: const Icon(Icons.vpn_key_outlined, size: 18),
+                  label: const Text('Set up bot access for this repo'),
                 ),
                 const Divider(height: 24),
                 const Text(
