@@ -32,7 +32,10 @@ const _githubAuthScopeRaw =
 const _githubRepositoryId =
     String.fromEnvironment('GITHUB_DEVICE_REPOSITORY_ID');
 
-bool get _githubConfigured => _githubClientId.trim().isNotEmpty;
+/// Pre-filled "create GitHub App" page (name/permissions already set).
+/// The user only ticks "Enable Device Flow" and taps Create.
+const _createGithubAppUrl =
+    'https://github.com/settings/apps/new?name=OC-Console&description=Sign%20in%20for%20OC%20Console&url=https://github.com/ddertmo/oc-console-android&callback_urls[]=https://github.com/login/device&public=false&webhook_active=false&issues=write&contents=write';
 
 // GitHub Apps use offline_access (expiring token + refresh token). An OAuth
 // App owner can override with e.g. GITHUB_AUTH_SCOPE=repo.
@@ -178,6 +181,7 @@ class _ConsolePageState extends State<ConsolePage> {
   // Advanced/manual fallback only. The normal flow never shows a token field;
   // the access token lives in secure storage (Android Keystore), never in the UI.
   final _manualToken = TextEditingController();
+  final _clientId = TextEditingController();
   final _owner = TextEditingController(text: 'ddertmo');
   final _repo = TextEditingController(text: 'opencode-console');
   final _issue = TextEditingController(text: '1');
@@ -199,6 +203,7 @@ class _ConsolePageState extends State<ConsolePage> {
   String? _sentCommentUrl;
 
   String _accessToken = '';
+  String _runtimeClientId = '';
   String? _refreshToken;
   DateTime? _accessExpiresAt;
   String? _login;
@@ -206,6 +211,14 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool>? _refreshInFlight;
 
   bool get _connected => _accessToken.isNotEmpty;
+
+  /// Client ID pasted in Advanced settings wins; the build-time value
+  /// (repo variable) is only a fallback. No rebuild needed either way.
+  String get _effectiveClientId => _runtimeClientId.trim().isNotEmpty
+      ? _runtimeClientId.trim()
+      : _githubClientId.trim();
+
+  bool get _githubConfigured => _effectiveClientId.isNotEmpty;
 
   String get _slug => '${_owner.text.trim()}/${_repo.text.trim()}';
   int get _issueNumber => int.tryParse(_issue.text.trim()) ?? 1;
@@ -220,6 +233,7 @@ class _ConsolePageState extends State<ConsolePage> {
   void dispose() {
     _timer?.cancel();
     _manualToken.dispose();
+    _clientId.dispose();
     _owner.dispose();
     _repo.dispose();
     _issue.dispose();
@@ -232,6 +246,8 @@ class _ConsolePageState extends State<ConsolePage> {
     _owner.text = prefs.getString('owner') ?? 'ddertmo';
     _repo.text = prefs.getString('repo') ?? 'opencode-console';
     _issue.text = prefs.getString('issue') ?? '1';
+    _runtimeClientId = prefs.getString('gh_client_id') ?? '';
+    _clientId.text = _runtimeClientId;
 
     // Non-sensitive profile cache for instant display on startup.
     final cachedLogin = prefs.getString('gh_login');
@@ -377,7 +393,7 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool> _doRefreshToken(String refreshToken) async {
     try {
       final result = await refreshDeviceToken(
-        clientId: _githubClientId,
+        clientId: _effectiveClientId,
         refreshToken: refreshToken,
       );
       await _storeAccessToken(
@@ -488,15 +504,15 @@ class _ConsolePageState extends State<ConsolePage> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF0E1319),
-        title: const Text('GitHub sign-in is not set up yet'),
+        title: const Text('One-time setup (1 minute)'),
         content: const Text(
-          'This build has no GitHub App client ID, so “Connect GitHub” '
-          'cannot start yet.\n\n'
-          'The app owner needs to create a GitHub App, enable Device Flow, '
-          'and set the GITHUB_DEVICE_CLIENT_ID repository variable. '
-          'Exact steps are in the README.\n\n'
-          'You can still use the manual token fallback under '
-          '“Advanced settings” below.',
+          '1. Tap “Create GitHub App” below\n'
+          '2. Tick “Enable Device Flow”, then tap “Create GitHub App”\n'
+          '3. Copy the Client ID shown\n'
+          '4. Back here: open “Advanced settings”, paste it, tap '
+          '“Save Client ID”\n\n'
+          'Then tap “Connect GitHub”. That’s it — no secret, '
+          'no repo settings, no rebuild.',
           style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -507,11 +523,10 @@ class _ConsolePageState extends State<ConsolePage> {
           FilledButton(
             onPressed: () {
               Navigator.of(dialogContext).pop();
-              _open(
-                'https://github.com/ddertmo/oc-console-android#connect-github-setup-app-owner-one-time',
-              );
+              setState(() => _showAdvanced = true);
+              _open(_createGithubAppUrl);
             },
-            child: const Text('Setup guide'),
+            child: const Text('Create GitHub App'),
           ),
         ],
       ),
@@ -531,7 +546,7 @@ class _ConsolePageState extends State<ConsolePage> {
         isScrollControlled: true,
         backgroundColor: Colors.transparent,
         builder: (_) => _AuthorizeSheet(
-          clientId: _githubClientId,
+          clientId: _effectiveClientId,
           scope: _effectiveAuthScope,
           repositoryId: _githubRepositoryId,
         ),
@@ -568,6 +583,23 @@ class _ConsolePageState extends State<ConsolePage> {
     if (!mounted) return;
     setState(() {});
     _setStatus('Disconnected. Your GitHub token was removed from this phone.');
+  }
+
+  Future<void> _saveClientId() async {
+    final value = _clientId.text.trim();
+    final prefs = await SharedPreferences.getInstance();
+    if (value.isEmpty) {
+      await prefs.remove('gh_client_id');
+    } else {
+      await prefs.setString('gh_client_id', value);
+    }
+    if (!mounted) return;
+    setState(() => _runtimeClientId = value);
+    _setStatus(
+      value.isEmpty
+          ? 'Client ID cleared.'
+          : 'Saved. Now tap “Connect GitHub” above.',
+    );
   }
 
   Future<void> _useManualToken() async {
@@ -1230,6 +1262,55 @@ class _ConsolePageState extends State<ConsolePage> {
                 label: const Text('Issue'),
               ),
             ],
+          ),
+          const SizedBox(height: 16),
+          const Divider(height: 1),
+          const SizedBox(height: 12),
+          const Text(
+            'GitHub sign-in setup (one time, about 1 minute)',
+            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            '1. Tap “Create GitHub App”\n'
+            '2. Tick “Enable Device Flow”, then “Create GitHub App”\n'
+            '3. Copy the Client ID\n'
+            '4. Paste it below and tap “Save Client ID”',
+            style: TextStyle(color: _muted, fontSize: 12.5, height: 1.55),
+          ),
+          const SizedBox(height: 10),
+          TextField(
+            controller: _clientId,
+            autocorrect: false,
+            enableSuggestions: false,
+            decoration: const InputDecoration(
+              labelText: 'GitHub Client ID',
+              hintText: 'Iv1... or Iv23...',
+            ),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            children: [
+              Expanded(
+                child: FilledButton(
+                  onPressed: () => _open(_createGithubAppUrl),
+                  child: const Text('Create GitHub App'),
+                ),
+              ),
+              const SizedBox(width: 10),
+              Expanded(
+                child: OutlinedButton(
+                  onPressed: _saveClientId,
+                  child: const Text('Save Client ID'),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          const Text(
+            'No secret. No repo settings. This ID is public and stays '
+            'only on your phone.',
+            style: TextStyle(color: _muted, fontSize: 11.5, height: 1.45),
           ),
           const SizedBox(height: 16),
           const Divider(height: 1),

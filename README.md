@@ -61,9 +61,11 @@ filled in. Then:
 
 1. Check **Enable Device Flow** ✅
 2. Click **Create GitHub App**
-3. Copy the **Client ID**, set it as the `GITHUB_DEVICE_CLIENT_ID` variable
-   (step 8 below), and rebuild (step 9 below). That's all — no client
-   secret, no callback server, nothing else to configure.
+3. Copy the **Client ID**, then in OC Console open **Advanced settings**,
+   paste it into **GitHub Client ID**, and tap **Save Client ID**.
+   That's all — no repo settings, no rebuild, no client secret.
+   (Setting the `GITHUB_DEVICE_CLIENT_ID` repo variable below also works,
+   but is not required.)
 
 ### Manual alternative: GitHub App (least privilege)
 
@@ -90,24 +92,17 @@ filled in. Then:
    expiration** under **Optional features** if prompted.
 7. Copy the **Client ID** (looks like `Iv1...` / `Iv23...`). This is public —
    it is not a secret.
-8. In this repo: **Settings → Secrets and variables → Actions → Variables →
-   New repository variable**:
-   - `GITHUB_DEVICE_CLIENT_ID` = the Client ID from step 7
-   - Optional: `GITHUB_DEVICE_REPOSITORY_ID` = `1492942458`
-     (restricts the issued token to `ddertmo/opencode-console` only)
-   - Leave `GITHUB_AUTH_SCOPE` unset (defaults to `offline_access`, correct
-     for GitHub Apps)
-9. Rebuild: **Actions → Build APK → Run workflow** (or push any commit).
-   The workflow passes the client ID with `--dart-define`, so the new APK's
-   **Connect GitHub** button works.
-10. Install the new APK and test: Connection → **Connect GitHub** → copy the
-    code → **Open GitHub to authorize** → approve → return to the app.
-    When GitHub asks which repositories the app may access, select only
-    `ddertmo/opencode-console`.
+8. In OC Console: **Advanced settings → GitHub Client ID** → paste the
+   Client ID → tap **Save Client ID**. No repo settings or rebuild needed.
+   (Optional alternative: set the `GITHUB_DEVICE_CLIENT_ID` repo variable
+   and rebuild — the in-app value takes precedence.)
+9. Test: Connection → **Connect GitHub** → copy the code →
+   **Open GitHub to authorize** → approve → return to the app.
+   When GitHub asks which repositories the app may access, select only
+   `ddertmo/opencode-console`.
 
-If the button says sign-in is “not set up yet”, the
-`GITHUB_DEVICE_CLIENT_ID` variable is missing/empty or the APK was built
-before it was set — set it (step 8) and rebuild (step 9).
+If the button says sign-in is “not set up yet”, paste the Client ID in
+Advanced settings (step 8) and tap **Save Client ID**.
 
 ### Alternative: OAuth App
 
