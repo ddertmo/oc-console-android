@@ -242,7 +242,7 @@ Future<DeviceTokenResult> pollDeviceToken({
         );
       case 'incorrect_device_code':
       case 'bad_verification_code':
-        throw const DeviceFlowException(
+        throw DeviceFlowException(
           'This authorization code is no longer valid. '
           'Tap “Try again” for a new code.',
           code: error,
