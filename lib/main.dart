@@ -175,7 +175,11 @@ class _Reply {
   bool get isAck => body.contains('Working on it');
   bool get isDone => body.contains('✅') || body.contains('Done');
   bool get isFailed => body.contains('❌') || body.contains('Failed');
-  bool get isChat => body.trimLeft().startsWith('💬');
+  bool get isChat =>
+      body.trimLeft().startsWith('💬') ||
+      body.contains('[CHAT]') ||
+      body.trimLeft().startsWith('/oc [CHAT]') ||
+      body.trimLeft().startsWith('/opencode [CHAT]');
 
   String? get prUrl =>
       RegExp(r'https://github\.com/[^\s)>\]]+/pull/\d+').firstMatch(body)?.group(0);
@@ -287,6 +291,7 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _installingWorkflow = false;
   DateTime? _lastSync;
   String _taskMode = 'task'; // 'task' (execute) or 'chat' (assistant Q&A)
+  String _statusFilter = 'all'; // all | chat | task
 
   String _accessToken = '';
   String? _refreshToken;
@@ -2969,19 +2974,57 @@ class _ConsolePageState extends State<ConsolePage> {
           _buildStatus(),
         ],
         const SizedBox(height: 14),
+        Wrap(
+          spacing: 8,
+          runSpacing: 8,
+          children: [
+            for (final entry in const [
+              ('all', 'All'),
+              ('chat', 'Chat'),
+              ('task', 'Tasks'),
+            ])
+              ChoiceChip(
+                label: Text(entry.$2),
+                selected: _statusFilter == entry.$1,
+                onSelected: (_) => setState(() => _statusFilter = entry.$1),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
         if (_replies.isEmpty)
           const Card(
             child: Padding(
               padding: EdgeInsets.all(16),
               child: Text(
-                'No tasks yet. Send one from the Task tab and its progress '
+                'No activity yet. Send a chat or task from the Task tab and it '
                 'will appear here automatically.',
                 style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
               ),
             ),
           )
-        else
-          for (final reply in _replies) _buildReply(reply),
+        else ...[
+          Builder(builder: (context) {
+            final filtered = _replies.where((r) {
+              if (_statusFilter == 'chat') return r.isChat;
+              if (_statusFilter == 'task') return !r.isChat;
+              return true;
+            }).toList();
+            if (filtered.isEmpty) {
+              return const Card(
+                child: Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text(
+                    'Nothing here for this filter. Tap "All" to see everything.',
+                    style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+                  ),
+                ),
+              );
+            }
+            return Column(
+              children: [for (final reply in filtered) _buildReply(reply)],
+            );
+          }),
+        ],
         if (_sentCommentUrl != null) ...[
           const SizedBox(height: 6),
           Align(
