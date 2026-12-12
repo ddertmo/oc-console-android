@@ -44,16 +44,30 @@ access tokens) to fully revoke it.
 
 ## Use
 
-1. Type a task (one bug or feature at a time).
+The app has four bottom tabs:
+
+- **Task** — type the task, attach screenshots, tap **Send to OpenCode**.
+  You jump to Status automatically to watch it progress.
+- **Status** — your messages and the bot's replies as chat-style history
+  (newest first), with live Working/Done/Failed states. **Delete** on any
+  item (or **Clear** for all) only hides it in this app on this phone —
+  GitHub keeps the task, replies, PRs and builds untouched. Done items
+  with a pull request show **Merge PR** right here; after merging, build
+  progress and the **Download APK** button appear here too.
+- **Profile** — your GitHub connection (token) and Disconnect.
+- **Menu** — pick the target repository from a dropdown of your repos
+  (no typing), command prefix (`/oc` by default), auto-merge toggle
+  (on by default), optional build-tracking settings for app repos,
+  and clear-history.
+
+1. Go to the **Task** tab, type a task (one bug or feature at a time).
 2. Tap **Screenshot** to attach up to 3 images — they are uploaded to the private
    console repo, never made public.
 3. Tap **Send to OpenCode**.
-4. Watch **Activity** in the app: **Working on it…** → **Done** with a PR link.
-5. Tap **Merge PR**, then install the new Sonora APK when it appears.
-
-**Advanced settings** (collapsed by default) only holds the target
-`owner` / `repo` / `issue` defaults: `ddertmo` / `opencode-console` / `1`.
-Normal users never need to touch it.
+4. Follow it in the **Status** tab. With auto-merge on (Menu), the PR
+   merges itself when the bot finishes and the build is tracked here;
+   otherwise tap **Merge PR** in Status. Install the new APK from
+   **Download APK** in Status when the build finishes.
 
 ## How it works
 
@@ -65,7 +79,11 @@ The app is a thin GitHub client. It:
 - POSTs a `/oc ...` comment to the console issue (REST API).
 - Uploads screenshots as files in the private console repo and puts their raw
   URLs in the comment (the OpenCode workflow downloads them with its own token).
-- Polls the issue comments every 20 seconds and renders the latest bot replies.
+- Polls the issue comments every 20 seconds and renders your messages and
+  the bot's replies as history in Status.
+- When auto-merge is on, merges finished pull requests via the GitHub API
+  and tracks the repository's build workflow run until the release asset
+  is downloadable — all without leaving the app.
 
 GitHub Actions does the planning, research, coding, PR, and APK build.
 
