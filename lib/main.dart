@@ -34,11 +34,6 @@ const _githubClientId = String.fromEnvironment('GITHUB_CLIENT_ID');
 const _makeTokenUrl =
     'https://github.com/settings/tokens/new?description=OC%20Console&scopes=repo';
 
-// GitHub Apps use offline_access (expiring token + refresh token). An OAuth
-// App owner can override with e.g. GITHUB_AUTH_SCOPE=repo.
-String get _effectiveAuthScope =>
-    _githubAuthScopeRaw.trim().isEmpty ? 'offline_access' : _githubAuthScopeRaw.trim();
-
 Widget _githubMarkImage({double size = 24}) {
   return Image.asset(
     'assets/github-mark.png',
