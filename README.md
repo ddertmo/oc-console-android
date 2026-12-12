@@ -55,10 +55,21 @@ The app has four bottom tabs:
   with a pull request show **Merge PR** right here; after merging, build
   progress and the **Download APK** button appear here too.
 - **Profile** — your GitHub connection (token) and Disconnect.
-- **Menu** — pick the target repository from a dropdown of your repos
-  (no typing), command prefix (`/oc` by default), auto-merge toggle
-  (on by default), optional build-tracking settings for app repos,
-  and clear-history.
+- **Menu** — project type preset (**Android / Web / Desktop / Other**),
+  target repository dropdown (your repos, no typing), console-issue
+  dropdown, command-prefix dropdown (`/oc` by default), auto-merge
+  toggle (on by default), build-tracking dropdowns (installed workflow
+  files, release tags, release assets — fetched from the target repo),
+  **Install workflow** button (adds the matching `.github/workflows/`
+  template to the target repo via the GitHub API), and clear-history.
+
+Chats are stored on GitHub as console-issue comments, not only on the
+phone: the bot keeps working on GitHub's cloud runners while the app is
+closed, and reopening the app (or pulling to refresh in Status) reloads
+the full history for the same GitHub account. There is no separate app
+account system — this app is for its owner only. (The bot backend in
+the private console repo currently targets Sonora; point the app at
+another repo once a console is set up there.)
 
 1. Go to the **Task** tab, type a task (one bug or feature at a time).
 2. Tap **Screenshot** to attach up to 3 images — they are uploaded to the private

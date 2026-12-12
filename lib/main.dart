@@ -14,6 +14,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'github_device_flow.dart';
+import 'workflow_templates.dart';
 
 const _bg = Color(0xFF07090C);
 const _card = Color(0xFF0E1319);
@@ -257,6 +258,28 @@ class _ConsolePageState extends State<ConsolePage> {
   double _updateProgress = 0;
   String? _updateError;
 
+  // Project-type presets + fetched dropdown options (Menu tab).
+  String _projectType = 'android';
+  final List<String> _workflowOptions = [
+    'build-apk.yml',
+    'build-web.yml',
+    'build-desktop.yml',
+    'ci.yml',
+  ];
+  final List<String> _tagOptions = [
+    'apk-latest',
+    'desktop-latest',
+    'web-latest',
+    'release-latest',
+  ];
+  List<String> _assetOptions = [''];
+  final List<({int number, String title})> _issueOptions = [
+    (number: 1, title: 'Console'),
+  ];
+  bool _buildOptionsLoading = false;
+  bool _installingWorkflow = false;
+  DateTime? _lastSync;
+
   String _accessToken = '';
   String? _refreshToken;
   DateTime? _accessExpiresAt;
@@ -308,6 +331,7 @@ class _ConsolePageState extends State<ConsolePage> {
         prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
     _apkAsset = _assetController.text.trim();
     _autoMerge = prefs.getBool('auto_merge') ?? true;
+    _projectType = prefs.getString('project_type') ?? 'android';
     _hiddenIds.addAll(
       (prefs.getStringList('hidden_comment_ids') ?? [])
           .map(int.tryParse)
@@ -385,6 +409,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _apkAsset = _assetController.text.trim();
     await prefs.setString('apk_asset', _apkAsset);
     await prefs.setBool('auto_merge', _autoMerge);
+    await prefs.setString('project_type', _projectType);
   }
 
   void _startPolling() {
@@ -934,8 +959,25 @@ class _ConsolePageState extends State<ConsolePage> {
       }
 
       _setStatus('Sending task to OpenCode...');
+      final typeLabel = switch (_projectType) {
+        'web' => 'Web project',
+        'desktop' => 'Desktop project',
+        'other' => 'Other project',
+        _ => 'Android app project',
+      };
+      final workflowName = _workflowController.text.trim();
+      final buildInstruction = workflowName.isEmpty
+          ? 'Project type: $typeLabel. Run the repo\'s existing tests/checks.'
+          : 'Project type: $typeLabel. Build workflow: $workflowName. '
+              'Follow existing patterns in this repo and make that workflow '
+              'pass (tests + build for this project type).';
+      final releaseLine = _apkAsset.trim().isEmpty
+          ? ''
+          : ' Release tag: $_releaseTag, asset: $_apkAsset.';
       final body = StringBuffer('$_commandPrefix ')
         ..writeln(task)
+        ..writeln()
+        ..writeln('$buildInstruction$releaseLine')
         ..writeln();
       if (imageUrls.isNotEmpty) {
         body.writeln('Screenshots:');
@@ -1038,6 +1080,7 @@ class _ConsolePageState extends State<ConsolePage> {
         _replies
           ..clear()
           ..addAll(parsed.take(30));
+        _lastSync = DateTime.now();
       });
 
       // Auto-merge finished pull requests (Menu toggle, on by default),
@@ -1569,6 +1612,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ..addAll(names);
       }
       if (mounted) setState(() {});
+      unawaited(_loadBuildOptions());
     } catch (e) {
       if (mounted) {
         setState(() => _repoError = 'Could not load your repositories.');
@@ -1581,10 +1625,243 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  void _applyProjectType(String type) {
+    final repoName = _repo.text.trim().isEmpty ? 'app' : _repo.text.trim();
+    setState(() => _projectType = type);
+    switch (type) {
+      case 'web':
+        _workflowController.text = 'build-web.yml';
+        _tagController.text = '';
+        _assetController.text = '';
+        break;
+      case 'desktop':
+        _workflowController.text = 'build-desktop.yml';
+        _tagController.text = 'desktop-latest';
+        _assetController.text = '';
+        break;
+      case 'other':
+        _workflowController.text = 'ci.yml';
+        _tagController.text = '';
+        _assetController.text = '';
+        break;
+      default:
+        _workflowController.text = 'build-apk.yml';
+        _tagController.text = 'apk-latest';
+        _assetController.text = '$repoName-latest.apk';
+    }
+    _save();
+    final template = workflowTemplates[type] ?? androidWorkflowTemplate;
+    _setStatus('${template.label} preset applied (${template.fileName}).');
+  }
+
+  Future<void> _loadBuildOptions() async {
+    if (!_connected || _buildOptionsLoading) return;
+    setState(() => _buildOptionsLoading = true);
+    try {
+      // Installed workflows in the target repo.
+      var res = await _authedGet(
+        Uri.parse('https://api.github.com/repos/$_slug/actions/workflows?per_page=100'),
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final workflows = (data['workflows'] as List?) ?? const [];
+        for (final workflow in workflows) {
+          if (workflow is! Map) continue;
+          final path = (workflow['path'] ?? '').toString();
+          final name = path.split('/').last;
+          if (name.isNotEmpty && !_workflowOptions.contains(name)) {
+            _workflowOptions.add(name);
+          }
+        }
+      }
+
+      // Release tags in the target repo.
+      res = await _authedGet(
+        Uri.parse('https://api.github.com/repos/$_slug/releases?per_page=20'),
+      );
+      if (res.statusCode == 200) {
+        final releases = (jsonDecode(res.body) as List).cast<dynamic>();
+        for (final release in releases) {
+          if (release is! Map) continue;
+          final tag = (release['tag_name'] ?? '').toString();
+          if (tag.isNotEmpty && !_tagOptions.contains(tag)) {
+            _tagOptions.add(tag);
+          }
+        }
+      }
+
+      // Open issues in the target repo (console issue picker).
+      res = await _authedGet(
+        Uri.parse('https://api.github.com/repos/$_slug/issues?state=open&per_page=20'),
+      );
+      if (res.statusCode == 200) {
+        final issues = (jsonDecode(res.body) as List).cast<dynamic>();
+        final options = <({int number, String title})>[];
+        for (final issue in issues) {
+          if (issue is! Map || issue['pull_request'] != null) continue;
+          final number = (issue['number'] as num?)?.toInt();
+          if (number == null) continue;
+          options.add((
+            number: number,
+            title: (issue['title'] ?? '').toString(),
+          ));
+        }
+        if (!options.any((o) => o.number == _issueNumber)) {
+          options.insert((number: _issueNumber, title: 'Console'));
+        }
+        if (options.isNotEmpty) {
+          _issueOptions
+            ..clear()
+            ..addAll(options);
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Dropdowns keep their preset fallbacks.
+    } finally {
+      if (mounted) setState(() => _buildOptionsLoading = false);
+    }
+    unawaited(_loadAssetOptions());
+  }
+
+  Future<void> _loadAssetOptions() async {
+    final tag = _tagController.text.trim();
+    if (!_connected || tag.isEmpty) {
+      if (mounted) setState(() => _assetOptions = ['']);
+      return;
+    }
+    try {
+      final res = await _authedGet(
+        Uri.parse(
+          'https://api.github.com/repos/$_slug/releases/tags/${Uri.encodeComponent(tag)}',
+        ),
+      );
+      if (res.statusCode != 200) return;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final assets = (data['assets'] as List?) ?? const [];
+      final names = <String>[''];
+      for (final asset in assets) {
+        if (asset is! Map) continue;
+        final name = (asset['name'] ?? '').toString();
+        if (name.isNotEmpty && !names.contains(name)) names.add(name);
+      }
+      final current = _assetController.text.trim();
+      if (current.isNotEmpty && !names.contains(current)) {
+        names.insert(1, current);
+      }
+      if (mounted) setState(() => _assetOptions = names);
+    } catch (_) {}
+  }
+
+  Future<void> _installWorkflowTemplate() async {
+    if (_installingWorkflow) return;
+    final template = workflowTemplates[_projectType] ?? androidWorkflowTemplate;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: Text('Install ${template.fileName}?'),
+        content: Text(
+          'This ${template.label} workflow will be created or updated in '
+          '$_slug at .github/workflows/${template.fileName}. '
+          'It runs on pushes to main after a merge.',
+          style: const TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Install workflow'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _installingWorkflow = true);
+    try {
+      final uri = Uri.parse(
+        'https://api.github.com/repos/$_slug/contents/.github/workflows/${template.fileName}',
+      );
+      String? sha;
+      final existing = await _authedGet(uri);
+      if (existing.statusCode == 200) {
+        try {
+          sha = (jsonDecode(existing.body) as Map<String, dynamic>)['sha']
+              ?.toString();
+        } catch (_) {}
+      }
+      final res = await _authedPut(
+        uri,
+        jsonEncode({
+          'message': 'ci: add ${template.fileName} (${template.label} template)',
+          'content': base64Encode(utf8.encode(template.content)),
+          if (sha != null) 'sha': sha,
+        }),
+      );
+      if (res.statusCode == 200 || res.statusCode == 201) {
+        _workflowController.text = template.fileName;
+        await _save();
+        if (mounted) setState(() {});
+        _setStatus('${template.fileName} installed in $_slug.');
+      } else {
+        _setStatus(
+          'Could not install workflow (${res.statusCode}): ${_errorMessage(res)}',
+          error: true,
+        );
+      }
+    } catch (e) {
+      _setStatus('Could not install workflow: $e', error: true);
+    } finally {
+      if (mounted) setState(() => _installingWorkflow = false);
+    }
+  }
+
+  Widget _menuDropdown({
+    required String label,
+    required String value,
+    required List<String> options,
+    required void Function(String) onChanged,
+    String emptyLabel = '(none)',
+  }) {
+    final opts = options.contains(value) ? options : [value, ...options];
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Text(label, style: const TextStyle(color: _muted, fontSize: 12)),
+        DropdownButton<String>(
+          value: opts.contains(value) ? value : opts.first,
+          isExpanded: true,
+          underline: Container(height: 1, color: _border),
+          items: [
+            for (final option in opts)
+              DropdownMenuItem(
+                value: option,
+                child: Text(
+                  option.isEmpty ? emptyLabel : option,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (next) {
+            if (next != null) onChanged(next);
+          },
+        ),
+      ],
+    );
+  }
+
   Widget _buildMenuTab() {
     final slug = _slug;
     final options =
         _repoOptions.contains(slug) ? _repoOptions : [slug, ..._repoOptions];
+    final template =
+        workflowTemplates[_projectType] ?? androidWorkflowTemplate;
+    final issueOpts = _issueOptions.any((o) => o.number == _issueNumber)
+        ? _issueOptions
+        : [(number: _issueNumber, title: 'Console'), ..._issueOptions];
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
       children: [
@@ -1617,6 +1894,65 @@ class _ConsolePageState extends State<ConsolePage> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
+                const Text(
+                  'Project type',
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 8),
+                SegmentedButton<String>(
+                  segments: const [
+                    ButtonSegment(
+                      value: 'android',
+                      label: Text('Android'),
+                      icon: Icon(Icons.android, size: 16),
+                    ),
+                    ButtonSegment(
+                      value: 'web',
+                      label: Text('Web'),
+                      icon: Icon(Icons.language, size: 16),
+                    ),
+                    ButtonSegment(
+                      value: 'desktop',
+                      label: Text('Desktop'),
+                      icon: Icon(Icons.desktop_windows_outlined, size: 16),
+                    ),
+                    ButtonSegment(
+                      value: 'other',
+                      label: Text('Other'),
+                      icon: Icon(Icons.more_horiz, size: 16),
+                    ),
+                  ],
+                  selected: {_projectType},
+                  onShowSelectedIcon: false,
+                  onSelectionChanged: (selection) =>
+                      _applyProjectType(selection.first),
+                  style: SegmentedButton.styleFrom(
+                    textStyle: const TextStyle(fontSize: 11),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  template.description,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 12.5,
+                    height: 1.45,
+                  ),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed:
+                      _installingWorkflow ? null : _installWorkflowTemplate,
+                  icon: _installingWorkflow
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.add_circle_outline, size: 18),
+                  label: Text('Install ${template.fileName} in this repo'),
+                ),
+                const Divider(height: 24),
                 const Text(
                   'Target repository',
                   style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
@@ -1663,6 +1999,7 @@ class _ConsolePageState extends State<ConsolePage> {
                                 setState(() {});
                                 _setStatus('Repository set to $value');
                                 await _refreshReplies(manual: true);
+                                unawaited(_loadBuildOptions());
                               },
                       ),
                     ),
@@ -1688,36 +2025,50 @@ class _ConsolePageState extends State<ConsolePage> {
                   ),
                 ],
                 const SizedBox(height: 12),
-                Row(
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Expanded(
-                      flex: 2,
-                      child: TextField(
-                        controller: _owner,
-                        autocorrect: false,
-                        decoration: const InputDecoration(labelText: 'Owner'),
-                      ),
+                    const Text(
+                      'Console issue',
+                      style: TextStyle(color: _muted, fontSize: 12),
                     ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _issue,
-                        keyboardType: TextInputType.number,
-                        decoration:
-                            const InputDecoration(labelText: 'Issue number'),
-                      ),
+                    DropdownButton<int>(
+                      value: issueOpts.any((o) => o.number == _issueNumber)
+                          ? _issueNumber
+                          : issueOpts.first.number,
+                      isExpanded: true,
+                      underline: Container(height: 1, color: _border),
+                      items: [
+                        for (final option in issueOpts)
+                          DropdownMenuItem(
+                            value: option.number,
+                            child: Text(
+                              '#${option.number} ${option.title}'.trim(),
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (value) async {
+                        if (value == null) return;
+                        _issue.text = '$value';
+                        await _save();
+                        if (!mounted) return;
+                        setState(() {});
+                        await _refreshReplies(manual: true);
+                      },
                     ),
                   ],
                 ),
                 const SizedBox(height: 10),
-                TextField(
-                  controller: _commandController,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: const InputDecoration(
-                    labelText: 'Command prefix',
-                    hintText: '/oc',
-                  ),
+                _menuDropdown(
+                  label: 'Command prefix',
+                  value: _commandController.text.trim(),
+                  options: const ['/oc', '/opencode', '/task', '/fix'],
+                  onChanged: (value) {
+                    _commandController.text = value;
+                    _save();
+                    setState(() {});
+                  },
                 ),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1737,52 +2088,63 @@ class _ConsolePageState extends State<ConsolePage> {
                   },
                 ),
                 const Divider(height: 20),
-                const Text(
-                  'Build tracking',
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                Row(
+                  children: [
+                    const Text(
+                      'Build tracking',
+                      style: TextStyle(
+                        fontSize: 16,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const Spacer(),
+                    if (_buildOptionsLoading)
+                      const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                  ],
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'For app repositories. For websites/other tasks, clear the APK file name.',
+                  'For app repositories. For websites/other tasks choose “(none)” for the APK file.',
                   style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
                 ),
                 const SizedBox(height: 10),
-                TextField(
-                  controller: _workflowController,
-                  autocorrect: false,
-                  enableSuggestions: false,
-                  decoration: const InputDecoration(
-                    labelText: 'Build workflow file',
-                    hintText: 'build-apk.yml',
-                  ),
+                _menuDropdown(
+                  label: 'Build workflow file',
+                  value: _workflowController.text.trim(),
+                  options: _workflowOptions,
+                  onChanged: (value) {
+                    _workflowController.text = value;
+                    _save();
+                    setState(() {});
+                  },
                 ),
                 const SizedBox(height: 10),
-                Row(
-                  children: [
-                    Expanded(
-                      child: TextField(
-                        controller: _tagController,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        decoration: const InputDecoration(
-                          labelText: 'Release tag',
-                          hintText: 'apk-latest',
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: TextField(
-                        controller: _assetController,
-                        autocorrect: false,
-                        enableSuggestions: false,
-                        decoration: const InputDecoration(
-                          labelText: 'APK file name',
-                          hintText: 'Sonora-latest.apk',
-                        ),
-                      ),
-                    ),
-                  ],
+                _menuDropdown(
+                  label: 'Release tag',
+                  value: _tagController.text.trim(),
+                  options: ['', ..._tagOptions],
+                  onChanged: (value) {
+                    _tagController.text = value;
+                    _save();
+                    setState(() {});
+                    unawaited(_loadAssetOptions());
+                  },
+                ),
+                const SizedBox(height: 10),
+                _menuDropdown(
+                  label: 'APK file name',
+                  value: _assetController.text.trim(),
+                  options: _assetOptions,
+                  emptyLabel: '(none — no download)',
+                  onChanged: (value) {
+                    _assetController.text = value;
+                    _save();
+                    setState(() {});
+                  },
                 ),
                 const SizedBox(height: 14),
                 Row(
@@ -1844,252 +2206,11 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  String _cleanBody(String value) {
-    var text = value.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
-    text = text.replaceAll(
-      RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
-      '',
-    );
-    text = text.replaceAll(RegExp(r'<[^>]+>'), '');
-    const skipExact = {'✅ Done', '❌ Failed', '⏳ Working on it...', '⏳ Working on it…'};
-    final lines = <String>[];
-    for (final raw in text.split('\n')) {
-      var line = raw.trim();
-      if (line.isEmpty) continue;
-      if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
-          .hasMatch(line)) {
-        continue;
-      }
-      if (RegExp(r'^https://github\.com/\S+/actions/runs/\d+\s*$')
-          .hasMatch(line)) {
-        continue;
-      }
-      if (RegExp(r'^https://github\.com/\S+/pull/\d+\s*$').hasMatch(line)) {
-        continue;
-      }
-      if (line.contains('/releases/download/')) continue;
-      line = line.replaceAll(
-        RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
-        '',
-      );
-      line = line.replaceAll(
-        RegExp(r'https://github\.com/\S+/pull/\d+'),
-        '',
-      );
-      line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
-      line = line.replaceAll('**', '').replaceAll('`', '');
-      line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
-      line = line.replaceAll(RegExp(r'[:\s]+$'), '');
-      if (line.isEmpty || skipExact.contains(line)) continue;
-      lines.add(line);
-    }
-    if (lines.isEmpty) return '';
-    // Strip the command that started the message ("/oc …" -> "…").
-    if (lines.first.startsWith('/')) {
-      final space = lines.first.indexOf(' ');
-      if (space > 0) {
-        lines[0] = lines.first.substring(space + 1).trim();
-      } else {
-        lines.removeAt(0);
-      }
-      lines.removeWhere((l) => l.isEmpty);
-      if (lines.isEmpty) return '';
-    }
-    var out = lines.join('\n');
-    if (out.length > 700) out = '${out.substring(0, 700)}…';
-    return out;
-  }
-
-  Future<void> _deleteActivity(_Reply reply) async {
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF0E1319),
-        title: const Text('Delete this activity?'),
-        content: const Text(
-          'This only hides it in this app on this phone.\n\n'
-          'The task, replies, pull request and builds on GitHub are '
-          'NOT deleted or changed.',
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Delete here'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    if (reply.id != 0 && !_hiddenIds.contains(reply.id)) {
-      _hiddenIds.add(reply.id);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(
-        'hidden_comment_ids',
-        _hiddenIds.map((e) => e.toString()).toList(),
-      );
-    }
-    if (!mounted) return;
-    setState(() {
-      _replies.removeWhere(
-        (r) => reply.id != 0 ? r.id == reply.id : r.url == reply.url,
-      );
-    });
-  }
-
-  Future<void> _clearAllActivity() async {
-    if (_replies.isEmpty) return;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF0E1319),
-        title: const Text('Clear all activity here?'),
-        content: const Text(
-          'This only hides your task history in this app on this phone.\n\n'
-          'Everything on GitHub — tasks, replies, pull requests and '
-          'builds — stays exactly as it is.',
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Clear here'),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
-    for (final reply in _replies) {
-      if (reply.id != 0) _hiddenIds.add(reply.id);
-    }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      'hidden_comment_ids',
-      _hiddenIds.map((e) => e.toString()).toList(),
-    );
-    if (!mounted) return;
-    setState(_replies.clear);
-  }
-
-  String _releaseDownloadUrl(String prUrl) {
-    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
-        .firstMatch(prUrl);
-    if (match == null) return prUrl;
-    final base = 'https://github.com/${match[1]}/${match[2]}';
-    if (_apkAsset.trim().isEmpty) return '$base/releases/latest';
-    return '$base/releases/download/$_releaseTag/$_apkAsset';
-  }
-
-  Future<void> _mergePr(String prUrl, {bool automatic = false}) async {
-    if (_mergingPrs.contains(prUrl) || _mergedPrs.contains(prUrl)) return;
-    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/(\d+)')
-        .firstMatch(prUrl);
-    if (match == null) return;
-    setState(() => _mergingPrs.add(prUrl));
-    try {
-      final res = await _authedPut(
-        Uri.parse(
-          'https://api.github.com/repos/${match[1]}/${match[2]}/pulls/${match[3]}/merge',
-        ),
-        jsonEncode({}),
-      );
-      if (res.statusCode >= 200 && res.statusCode < 300) {
-        _mergedPrs.add(prUrl);
-        _mergeTimes[prUrl] = DateTime.now().toUtc().toIso8601String();
-        _mergeErrors.remove(prUrl);
-        final prefs = await SharedPreferences.getInstance();
-        await prefs.setStringList('merged_prs', _mergedPrs.toList());
-        await prefs.setString('merge_times', jsonEncode(_mergeTimes));
-        if (mounted) {
-          setState(() {});
-          _setStatus(
-            automatic
-                ? 'Pull request merged. Building…'
-                : 'Merged. Building…',
-          );
-        }
-        await _pollBuilds();
-      } else {
-        _mergeErrors[prUrl] =
-            'Merge failed (${res.statusCode}): ${_errorMessage(res)}';
-        if (mounted) setState(() {});
-      }
-    } catch (e) {
-      _mergeErrors[prUrl] = 'Merge failed: $e';
-      if (mounted) setState(() {});
-    } finally {
-      _mergingPrs.remove(prUrl);
-      if (mounted) setState(() {});
-    }
-  }
-
-  Future<void> _pollBuilds() async {
-    if (_pollingBuilds || _buildWorkflow.trim().isEmpty) return;
-    final pending = _mergedPrs
-        .where((u) => _buildByPr[u]?.status != 'completed')
-        .toList(growable: false);
-    if (pending.isEmpty) return;
-    _pollingBuilds = true;
-    try {
-      for (final prUrl in pending) {
-        final match =
-            RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
-                .firstMatch(prUrl);
-        if (match == null) continue;
-        final uri = Uri.parse(
-          'https://api.github.com/repos/${match[1]}/${match[2]}'
-          '/actions/workflows/${_buildWorkflow.trim()}/runs?per_page=5',
-        );
-        final res = await _authedGet(uri);
-        if (res.statusCode != 200) continue;
-        final data = jsonDecode(res.body) as Map<String, dynamic>;
-        final runs = (data['workflow_runs'] as List?) ?? const [];
-        final mergeTime = _mergeTimes[prUrl] == null
-            ? null
-            : DateTime.tryParse(_mergeTimes[prUrl]!);
-        Map? chosen;
-        for (final run in runs) {
-          if (run is! Map) continue;
-          final created =
-              DateTime.tryParse((run['created_at'] ?? '').toString());
-          if (mergeTime == null ||
-              created == null ||
-              !created.isBefore(
-                mergeTime.subtract(const Duration(minutes: 2)),
-              )) {
-            chosen = run;
-            break;
-          }
-        }
-        chosen ??= runs.whereType<Map>().isEmpty
-            ? null
-            : runs.whereType<Map>().first;
-        if (chosen != null) {
-          _buildByPr[prUrl] = _BuildInfo(
-            status: (chosen['status'] ?? '').toString(),
-            conclusion: chosen['conclusion']?.toString(),
-            url: (chosen['html_url'] ?? '').toString(),
-          );
-        }
-      }
-      if (mounted) setState(() {});
-    } catch (_) {
-      // Build status is best-effort; the download buttons still work.
-    } finally {
-      _pollingBuilds = false;
-    }
-  }
-
   Widget _buildStatusTab() {
-    return ListView(
+    return RefreshIndicator(
+      onRefresh: () => _refreshReplies(manual: true),
+      child: ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
       children: [
         Row(
@@ -2120,6 +2241,13 @@ class _ConsolePageState extends State<ConsolePage> {
           'Delete only hides items here — GitHub is never changed.',
           style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
         ),
+        if (_lastSync != null) ...[
+          const SizedBox(height: 4),
+          Text(
+            'Updated ${_ago(_lastSync)} · pull down to refresh',
+            style: const TextStyle(color: _muted, fontSize: 11.5),
+          ),
+        ],
         if (_status != null) ...[
           const SizedBox(height: 12),
           _buildStatus(),
@@ -2150,6 +2278,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
         ],
       ],
+      ),
     );
   }
 
