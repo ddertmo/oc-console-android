@@ -23,19 +23,16 @@ const _red = Color(0xFFF85149);
 const _blue = Color(0xFF58A6FF);
 const _orange = Color(0xFFFB923C);
 
-// Build-time GitHub sign-in configuration (public client ID only, never a
-// secret). Set via --dart-define=GITHUB_CLIENT_ID=... from the repo variable
-// GITHUB_DEVICE_CLIENT_ID. See README "Connect GitHub setup (app owner)".
+// Sign-in is token-only (see _makeTokenUrl below). This build-time client
+// ID is only a fallback for refreshing legacy expiring tokens; normal
+// token sign-in needs no configuration at all.
 const _githubClientId = String.fromEnvironment('GITHUB_CLIENT_ID');
-const _githubAuthScopeRaw =
-    String.fromEnvironment('GITHUB_AUTH_SCOPE', defaultValue: 'offline_access');
-const _githubRepositoryId =
-    String.fromEnvironment('GITHUB_DEVICE_REPOSITORY_ID');
 
-/// Pre-filled "create GitHub App" page (name/permissions already set).
-/// The user only ticks "Enable Device Flow" and taps Create.
-const _createGithubAppUrl =
-    'https://github.com/settings/apps/new?name=OC-Console&description=Sign%20in%20for%20OC%20Console&url=https://github.com/ddertmo/oc-console-android&callback_urls[]=https://github.com/login/device&public=false&webhook_active=false&issues=write&contents=write';
+/// One-tap token creation: GitHub's classic token page with the token
+/// name ("OC Console") and the `repo` scope already filled in.
+/// The user only taps "Generate token" and copies the result.
+const _makeTokenUrl =
+    'https://github.com/settings/tokens/new?description=OC%20Console&scopes=repo';
 
 // GitHub Apps use offline_access (expiring token + refresh token). An OAuth
 // App owner can override with e.g. GITHUB_AUTH_SCOPE=repo.
@@ -181,7 +178,6 @@ class _ConsolePageState extends State<ConsolePage> {
   // Advanced/manual fallback only. The normal flow never shows a token field;
   // the access token lives in secure storage (Android Keystore), never in the UI.
   final _manualToken = TextEditingController();
-  final _clientId = TextEditingController();
   final _owner = TextEditingController(text: 'ddertmo');
   final _repo = TextEditingController(text: 'opencode-console');
   final _issue = TextEditingController(text: '1');
@@ -203,7 +199,6 @@ class _ConsolePageState extends State<ConsolePage> {
   String? _sentCommentUrl;
 
   String _accessToken = '';
-  String _runtimeClientId = '';
   String? _refreshToken;
   DateTime? _accessExpiresAt;
   String? _login;
@@ -211,14 +206,6 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool>? _refreshInFlight;
 
   bool get _connected => _accessToken.isNotEmpty;
-
-  /// Client ID pasted in Advanced settings wins; the build-time value
-  /// (repo variable) is only a fallback. No rebuild needed either way.
-  String get _effectiveClientId => _runtimeClientId.trim().isNotEmpty
-      ? _runtimeClientId.trim()
-      : _githubClientId.trim();
-
-  bool get _githubConfigured => _effectiveClientId.isNotEmpty;
 
   String get _slug => '${_owner.text.trim()}/${_repo.text.trim()}';
   int get _issueNumber => int.tryParse(_issue.text.trim()) ?? 1;
@@ -233,7 +220,6 @@ class _ConsolePageState extends State<ConsolePage> {
   void dispose() {
     _timer?.cancel();
     _manualToken.dispose();
-    _clientId.dispose();
     _owner.dispose();
     _repo.dispose();
     _issue.dispose();
@@ -246,8 +232,6 @@ class _ConsolePageState extends State<ConsolePage> {
     _owner.text = prefs.getString('owner') ?? 'ddertmo';
     _repo.text = prefs.getString('repo') ?? 'opencode-console';
     _issue.text = prefs.getString('issue') ?? '1';
-    _runtimeClientId = prefs.getString('gh_client_id') ?? '';
-    _clientId.text = _runtimeClientId;
 
     // Non-sensitive profile cache for instant display on startup.
     final cachedLogin = prefs.getString('gh_login');
@@ -371,8 +355,11 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool> _ensureFreshToken({bool force = false}) async {
     if (!_connected) return false;
     final refresh = _refreshToken;
-    if (refresh == null || refresh.isEmpty || !_githubConfigured) {
-      // Manual PAT / non-expiring OAuth token: nothing to refresh.
+    if (refresh == null ||
+        refresh.isEmpty ||
+        _githubClientId.trim().isEmpty) {
+      // Token sign-in (and legacy tokens without a client ID): the token
+      // is used as-is; only legacy expiring tokens need a refresh attempt.
       return true;
     }
     final expiry = _accessExpiresAt;
@@ -393,7 +380,7 @@ class _ConsolePageState extends State<ConsolePage> {
   Future<bool> _doRefreshToken(String refreshToken) async {
     try {
       final result = await refreshDeviceToken(
-        clientId: _effectiveClientId,
+        clientId: _githubClientId,
         refreshToken: refreshToken,
       );
       await _storeAccessToken(
@@ -434,7 +421,7 @@ class _ConsolePageState extends State<ConsolePage> {
       if (res.statusCode == 401) {
         await _clearConnection();
         _setStatus(
-          'GitHub rejected this connection. Connect GitHub again.',
+          'GitHub rejected this connection. Please paste your token again.',
           error: true,
         );
         return false;
@@ -455,7 +442,7 @@ class _ConsolePageState extends State<ConsolePage> {
           DateTime.now().isAfter(expiry)) {
         await _clearConnection();
         _setStatus(
-          'Your GitHub session expired. Connect GitHub again.',
+          'Your GitHub session expired. Please paste your token again.',
           error: true,
         );
         return false;
@@ -499,83 +486,6 @@ class _ConsolePageState extends State<ConsolePage> {
     return res;
   }
 
-  Future<void> _showNotConfigured() async {
-    await showDialog<void>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF0E1319),
-        title: const Text('One-time setup (1 minute)'),
-        content: const Text(
-          '1. Tap “Create GitHub App” below\n'
-          '2. Tick “Enable Device Flow”, then tap “Create GitHub App”\n'
-          '3. Copy the Client ID shown\n'
-          '4. Back here: open “Advanced settings”, paste it, tap '
-          '“Save Client ID”\n\n'
-          'Then tap “Connect GitHub”. That’s it — no secret, '
-          'no repo settings, no rebuild.',
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(),
-            child: const Text('Close'),
-          ),
-          FilledButton(
-            onPressed: () {
-              Navigator.of(dialogContext).pop();
-              setState(() => _showAdvanced = true);
-              _open(_createGithubAppUrl);
-            },
-            child: const Text('Create GitHub App'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Future<void> _connectGitHub() async {
-    if (_connecting) return;
-    if (!_githubConfigured) {
-      await _showNotConfigured();
-      return;
-    }
-    setState(() => _connecting = true);
-    try {
-      final result = await showModalBottomSheet<DeviceTokenResult>(
-        context: context,
-        isScrollControlled: true,
-        backgroundColor: Colors.transparent,
-        builder: (_) => _AuthorizeSheet(
-          clientId: _effectiveClientId,
-          scope: _effectiveAuthScope,
-          repositoryId: _githubRepositoryId,
-        ),
-      );
-      if (!mounted || result == null) return;
-
-      await _storeAccessToken(
-        result.accessToken,
-        refreshToken: result.refreshToken,
-        expiresIn: result.expiresIn,
-        resetRefresh: true,
-      );
-      if (mounted) setState(() {});
-      final ok = await _fetchAndStoreUser();
-      if (!mounted) return;
-      if (ok) {
-        _setStatus(
-          _login != null
-              ? 'Connected as @$_login. You can send tasks now.'
-              : 'Connected. You can send tasks now.',
-        );
-        _startPolling();
-        await _refreshReplies();
-      }
-    } finally {
-      if (mounted) setState(() => _connecting = false);
-    }
-  }
-
   Future<void> _disconnect() async {
     _timer?.cancel();
     await _clearConnection();
@@ -585,42 +495,34 @@ class _ConsolePageState extends State<ConsolePage> {
     _setStatus('Disconnected. Your GitHub token was removed from this phone.');
   }
 
-  Future<void> _saveClientId() async {
-    final value = _clientId.text.trim();
-    final prefs = await SharedPreferences.getInstance();
-    if (value.isEmpty) {
-      await prefs.remove('gh_client_id');
-    } else {
-      await prefs.setString('gh_client_id', value);
-    }
-    if (!mounted) return;
-    setState(() => _runtimeClientId = value);
-    _setStatus(
-      value.isEmpty
-          ? 'Client ID cleared.'
-          : 'Saved. Now tap “Connect GitHub” above.',
-    );
-  }
-
+  /// Token-only sign-in: paste a token, the app validates it, loads your
+  /// username/avatar, saves it securely, and starts watching for replies.
   Future<void> _useManualToken() async {
     final token = _manualToken.text.trim();
     if (token.isEmpty) {
-      _setStatus('Paste a token first, or use Connect GitHub.', error: true);
+      _setStatus('Paste your token first.', error: true);
       return;
     }
-    await _storeAccessToken(token, resetRefresh: true);
-    if (mounted) setState(() {});
-    final ok = await _fetchAndStoreUser();
-    if (!mounted || !_connected) return;
-    _manualToken.clear();
-    _setStatus(
-      _login != null
-          ? 'Connected as @$_login (manual token).'
-          : 'Connected with manual token.',
-    );
-    if (ok) {
-      _startPolling();
-      await _refreshReplies();
+    if (_connecting) return;
+    setState(() => _connecting = true);
+    _setStatus('Connecting...');
+    try {
+      await _storeAccessToken(token, resetRefresh: true);
+      if (mounted) setState(() {});
+      final ok = await _fetchAndStoreUser();
+      if (!mounted || !_connected) return;
+      _manualToken.clear();
+      _setStatus(
+        _login != null
+            ? 'Connected as @$_login. You can send tasks now.'
+            : 'Connected. You can send tasks now.',
+      );
+      if (ok) {
+        _startPolling();
+        await _refreshReplies();
+      }
+    } finally {
+      if (mounted) setState(() => _connecting = false);
     }
   }
 
@@ -701,8 +603,7 @@ class _ConsolePageState extends State<ConsolePage> {
     final task = _task.text.trim();
 
     if (!_connected) {
-      setState(() => _showAdvanced = true);
-      _setStatus('Connect GitHub first.', error: true);
+      _setStatus('Paste your token above to connect.', error: true);
       return;
     }
     if (task.isEmpty) {
@@ -1142,7 +1043,7 @@ class _ConsolePageState extends State<ConsolePage> {
                       Text(
                         connected
                             ? (_login != null ? '@$_login' : 'Connected')
-                            : 'Connect your account to OC Console.',
+                            : 'Paste your GitHub token to connect.',
                         style: const TextStyle(color: _muted, fontSize: 13),
                       ),
                     ],
@@ -1154,8 +1055,31 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             const SizedBox(height: 18),
             if (!connected) ...[
+              TextField(
+                controller: _manualToken,
+                obscureText: !_showManualToken,
+                autocorrect: false,
+                enableSuggestions: false,
+                textInputAction: TextInputAction.done,
+                onSubmitted: _connecting ? null : (_) => _useManualToken(),
+                decoration: InputDecoration(
+                  labelText: 'GitHub token',
+                  hintText: 'ghp_... or github_pat_...',
+                  suffixIcon: IconButton(
+                    onPressed: () =>
+                        setState(() => _showManualToken = !_showManualToken),
+                    icon: Icon(
+                      _showManualToken
+                          ? Icons.visibility_off_outlined
+                          : Icons.visibility_outlined,
+                      size: 20,
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 12),
               FilledButton.icon(
-                onPressed: _connecting ? null : _connectGitHub,
+                onPressed: _connecting ? null : _useManualToken,
                 style: _greenPillStyle(),
                 icon: _connecting
                     ? const SizedBox(
@@ -1166,12 +1090,20 @@ class _ConsolePageState extends State<ConsolePage> {
                           color: Colors.white,
                         ),
                       )
-                    : _githubMarkImage(size: 21),
-                label: Text(_connecting ? 'Connecting...' : 'Connect GitHub'),
+                    : const Icon(Icons.key_rounded, size: 19),
+                label: Text(_connecting ? 'Connecting...' : 'Connect with token'),
+              ),
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () => _open(_makeTokenUrl),
+                style: _outlinePillStyle(),
+                icon: const Icon(Icons.open_in_new, size: 18),
+                label: const Text('Make new token'),
               ),
               const SizedBox(height: 12),
               const Text(
-                'Secure authorization through GitHub. No manual token creation.',
+                'Tap “Make new token”, tap “Generate token”, copy it, '
+                'paste it above, tap “Connect with token”. Done.',
                 textAlign: TextAlign.center,
                 style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
               ),
@@ -1262,90 +1194,6 @@ class _ConsolePageState extends State<ConsolePage> {
                 label: const Text('Issue'),
               ),
             ],
-          ),
-          const SizedBox(height: 16),
-          const Divider(height: 1),
-          const SizedBox(height: 12),
-          const Text(
-            'GitHub sign-in setup (one time, about 1 minute)',
-            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            '1. Tap “Create GitHub App”\n'
-            '2. Tick “Enable Device Flow”, then “Create GitHub App”\n'
-            '3. Copy the Client ID\n'
-            '4. Paste it below and tap “Save Client ID”',
-            style: TextStyle(color: _muted, fontSize: 12.5, height: 1.55),
-          ),
-          const SizedBox(height: 10),
-          TextField(
-            controller: _clientId,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: const InputDecoration(
-              labelText: 'GitHub Client ID',
-              hintText: 'Iv1... or Iv23...',
-            ),
-          ),
-          const SizedBox(height: 10),
-          Row(
-            children: [
-              Expanded(
-                child: FilledButton(
-                  onPressed: () => _open(_createGithubAppUrl),
-                  child: const Text('Create GitHub App'),
-                ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: OutlinedButton(
-                  onPressed: _saveClientId,
-                  child: const Text('Save Client ID'),
-                ),
-              ),
-            ],
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'No secret. No repo settings. This ID is public and stays '
-            'only on your phone.',
-            style: TextStyle(color: _muted, fontSize: 11.5, height: 1.45),
-          ),
-          const SizedBox(height: 16),
-          const Divider(height: 1),
-          const SizedBox(height: 12),
-          TextField(
-            controller: _manualToken,
-            obscureText: !_showManualToken,
-            autocorrect: false,
-            enableSuggestions: false,
-            decoration: InputDecoration(
-              labelText: 'Manual token (advanced fallback)',
-              hintText: 'ghp_... or github_pat_...',
-              suffixIcon: IconButton(
-                onPressed: () =>
-                    setState(() => _showManualToken = !_showManualToken),
-                icon: Icon(
-                  _showManualToken
-                      ? Icons.visibility_off_outlined
-                      : Icons.visibility_outlined,
-                  size: 20,
-                ),
-              ),
-            ),
-          ),
-          const SizedBox(height: 10),
-          OutlinedButton(
-            onPressed: _useManualToken,
-            child: const Text('Use manual token'),
-          ),
-          const SizedBox(height: 8),
-          const Text(
-            'Prefer “Connect GitHub” above — no token to copy. '
-            'Tokens are stored only on this phone (Android Keystore). '
-            'Screenshots are uploaded to the private console repo, never made public.',
-            style: TextStyle(color: _muted, fontSize: 11.5, height: 1.45),
           ),
         ],
       ],
@@ -1555,331 +1403,3 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 }
 
-class _AuthorizeSheet extends StatefulWidget {
-  const _AuthorizeSheet({
-    required this.clientId,
-    required this.scope,
-    required this.repositoryId,
-  });
-
-  final String clientId;
-  final String scope;
-  final String repositoryId;
-
-  @override
-  State<_AuthorizeSheet> createState() => _AuthorizeSheetState();
-}
-
-class _AuthorizeSheetState extends State<_AuthorizeSheet> {
-  DeviceAuthorization? _auth;
-  String? _error;
-  bool _loading = true;
-  bool _waiting = false;
-  bool _cancelled = false;
-  bool _copied = false;
-
-  @override
-  void initState() {
-    super.initState();
-    _start();
-  }
-
-  @override
-  void dispose() {
-    _cancelled = true;
-    super.dispose();
-  }
-
-  Future<void> _start() async {
-    if (mounted) {
-      setState(() {
-        _loading = true;
-        _waiting = false;
-        _error = null;
-        _auth = null;
-        _copied = false;
-      });
-    }
-    try {
-      final auth = await requestDeviceAuthorization(
-        clientId: widget.clientId,
-        scope: widget.scope,
-      );
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _auth = auth;
-        _loading = false;
-        _waiting = true;
-      });
-      final result = await pollDeviceToken(
-        clientId: widget.clientId,
-        authorization: auth,
-        repositoryId: widget.repositoryId,
-        isCancelled: () => _cancelled,
-      );
-      if (!mounted || _cancelled) return;
-      Navigator.of(context).pop(result);
-    } on DeviceFlowCancelled {
-      return;
-    } catch (e) {
-      if (!mounted || _cancelled) return;
-      setState(() {
-        _loading = false;
-        _waiting = false;
-        _error = e.toString();
-      });
-    }
-  }
-
-  Future<void> _openGitHub() async {
-    final url = _auth?.verificationUri ?? 'https://github.com/login/device';
-    final uri = Uri.tryParse(url);
-    if (uri == null) return;
-    final ok = await launchUrl(uri, mode: LaunchMode.externalApplication);
-    if (!ok && mounted) {
-      setState(
-        () => _error =
-            'Could not open GitHub. Go to github.com/login/device and '
-            'enter the code manually.',
-      );
-    }
-  }
-
-  Future<void> _copyCode() async {
-    final code = _auth?.userCode;
-    if (code == null) return;
-    await Clipboard.setData(ClipboardData(text: code));
-    if (!mounted) return;
-    setState(() => _copied = true);
-    Future<void>.delayed(const Duration(seconds: 2), () {
-      if (mounted) setState(() => _copied = false);
-    });
-  }
-
-  void _cancel() {
-    _cancelled = true;
-    Navigator.of(context).pop();
-  }
-
-  ButtonStyle _greenPill() => FilledButton.styleFrom(
-        backgroundColor: const Color(0xFF12994A),
-        foregroundColor: Colors.white,
-        minimumSize: const Size.fromHeight(52),
-        shape: const StadiumBorder(),
-        textStyle: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
-      );
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      decoration: const BoxDecoration(
-        color: Color(0xFF0B0D10),
-        borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
-      ),
-      child: SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.fromLTRB(20, 12, 20, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Center(
-                child: Container(
-                  width: 40,
-                  height: 4,
-                  decoration: BoxDecoration(
-                    color: _border,
-                    borderRadius: BorderRadius.circular(999),
-                  ),
-                ),
-              ),
-              const SizedBox(height: 16),
-              Row(
-                children: [
-                  const Expanded(
-                    child: Text(
-                      'Authorize GitHub',
-                      style: TextStyle(
-                        fontSize: 22,
-                        fontWeight: FontWeight.w800,
-                      ),
-                    ),
-                  ),
-                  _githubMarkImage(size: 28),
-                ],
-              ),
-              const SizedBox(height: 6),
-              const Text(
-                'Connect your GitHub account to OC Console.',
-                style: TextStyle(color: _muted, fontSize: 13.5),
-              ),
-              const SizedBox(height: 18),
-              if (_loading)
-                const Padding(
-                  padding: EdgeInsets.symmetric(vertical: 28),
-                  child: Column(
-                    children: [
-                      CircularProgressIndicator(color: _accent, strokeWidth: 2.4),
-                      SizedBox(height: 14),
-                      Text(
-                        'Getting your one-time code...',
-                        style: TextStyle(color: _muted, fontSize: 13),
-                      ),
-                    ],
-                  ),
-                )
-              else if (_auth == null)
-                _buildErrorPanel()
-              else
-                _buildCodePanel(),
-              const SizedBox(height: 8),
-              Align(
-                alignment: Alignment.center,
-                child: TextButton(
-                  onPressed: _cancel,
-                  child: const Text('Cancel'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
-
-  Widget _buildErrorPanel() {
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          padding: const EdgeInsets.all(14),
-          decoration: BoxDecoration(
-            color: _red.withValues(alpha: 0.08),
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: _red.withValues(alpha: 0.35)),
-          ),
-          child: Text(
-            _error ?? 'Something went wrong. Please try again.',
-            style: const TextStyle(color: _red, fontSize: 13, height: 1.5),
-          ),
-        ),
-        const SizedBox(height: 14),
-        FilledButton(
-          onPressed: _start,
-          style: _greenPill(),
-          child: const Text('Try again'),
-        ),
-      ],
-    );
-  }
-
-  Widget _buildCodePanel() {
-    final auth = _auth!;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Container(
-          padding: const EdgeInsets.all(18),
-          decoration: BoxDecoration(
-            color: const Color(0xFF191D22),
-            borderRadius: BorderRadius.circular(16),
-          ),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              const Text(
-                'YOUR ONE-TIME AUTHORIZATION CODE',
-                textAlign: TextAlign.center,
-                style: TextStyle(
-                  color: _muted,
-                  fontSize: 11,
-                  letterSpacing: 1.2,
-                  fontWeight: FontWeight.w600,
-                ),
-              ),
-              const SizedBox(height: 10),
-              Text(
-                auth.userCode,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 34,
-                  fontWeight: FontWeight.w800,
-                  letterSpacing: 3,
-                ),
-              ),
-              const SizedBox(height: 14),
-              OutlinedButton.icon(
-                onPressed: _copyCode,
-                style: OutlinedButton.styleFrom(
-                  foregroundColor: _text,
-                  side: const BorderSide(color: _border),
-                  minimumSize: const Size.fromHeight(48),
-                  shape: const StadiumBorder(),
-                ),
-                icon: Icon(
-                  _copied ? Icons.check : Icons.content_copy,
-                  size: 18,
-                ),
-                label: Text(_copied ? 'Copied' : 'Copy code'),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 16),
-        FilledButton.icon(
-          onPressed: _openGitHub,
-          style: _greenPill(),
-          icon: const Icon(Icons.open_in_new, size: 19),
-          label: const Text('Open GitHub to authorize'),
-        ),
-        const SizedBox(height: 14),
-        if (_error != null) ...[
-          Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              color: _red.withValues(alpha: 0.08),
-              borderRadius: BorderRadius.circular(12),
-              border: Border.all(color: _red.withValues(alpha: 0.35)),
-            ),
-            child: Text(
-              _error!,
-              style: const TextStyle(color: _red, fontSize: 12.5, height: 1.5),
-            ),
-          ),
-          const SizedBox(height: 12),
-          FilledButton(
-            onPressed: _start,
-            style: _greenPill(),
-            child: const Text('Try again'),
-          ),
-        ] else if (_waiting)
-          const Row(
-            children: [
-              SizedBox(
-                width: 18,
-                height: 18,
-                child: CircularProgressIndicator(
-                  color: _accent,
-                  strokeWidth: 2.2,
-                ),
-              ),
-              SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  'Waiting for GitHub authorization...',
-                  style: TextStyle(color: _text, fontSize: 13.5),
-                ),
-              ),
-            ],
-          ),
-        const SizedBox(height: 10),
-        const Text(
-          'Enter the code on GitHub and approve access. '
-          'Return here when finished.',
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
-        ),
-      ],
-    );
-  }
-}
