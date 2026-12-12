@@ -2292,7 +2292,7 @@ class _ConsolePageState extends State<ConsolePage> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(
         'hidden_comment_ids',
-        _hiddenIds.toList(),
+        _hiddenIds.map((e) => e.toString()).toList(),
       );
     }
     if (!mounted) return;
@@ -2333,7 +2333,10 @@ class _ConsolePageState extends State<ConsolePage> {
       if (reply.id != 0) _hiddenIds.add(reply.id);
     }
     final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList('hidden_comment_ids', _hiddenIds.toList());
+    await prefs.setStringList(
+      'hidden_comment_ids',
+      _hiddenIds.map((e) => e.toString()).toList(),
+    );
     if (!mounted) return;
     setState(_replies.clear);
   }
