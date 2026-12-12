@@ -2594,10 +2594,19 @@ class _ConsolePageState extends State<ConsolePage> {
       '',
     );
     text = text.replaceAll(RegExp(r'<[^>]+>'), '');
-    const skipExact = {'✅ Done', '❌ Failed', '⏳ Working on it...', '⏳ Working on it…'};
+    const skipExact = {
+      '✅ Done',
+      '❌ Failed',
+      '⏳ Working on it...',
+      '⏳ Working on it…',
+      '💬 Assistant',
+    };
     final lines = <String>[];
     for (final raw in text.split('\n')) {
       var line = raw.trim();
+      line = line.replaceAll(RegExp(r'^/(oc|opencode)[[:space:]]+'), '');
+      if (line.startsWith('[CHAT]')) line = line.substring(6).trim();
+      if (line == '_Sent from OC Console on Android._') continue;
       if (line.isEmpty) continue;
       if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
           .hasMatch(line)) {
@@ -2950,7 +2959,9 @@ class _ConsolePageState extends State<ConsolePage> {
     final build = pr == null ? null : _buildByPr[pr];
 
     final links = <(String, String)>[
-      if (reply.runUrl != null) ('View run', reply.runUrl!),
+      // Chat replies deliberately hide "View run": chatting should never
+      // throw the user onto a workflow page.
+      if (reply.runUrl != null && !reply.isChat) ('View run', reply.runUrl!),
       if (reply.apkUrl != null && !merged) ('Download build', reply.apkUrl!),
       ('GitHub', reply.url),
     ];

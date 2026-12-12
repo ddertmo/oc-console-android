@@ -76,9 +76,11 @@ Chats are stored on GitHub as console-issue comments, not only on the
 phone: the bot keeps working on GitHub's cloud runners while the app is
 closed, and reopening the app (or pulling to refresh in Status) reloads
 the full history for the same GitHub account. Chat-mode messages
-(`/oc [CHAT] …`) are answered by a fast read-only model pass in the
-console workflow — no plan/review/builder, no PR, no build — while Task
-mode keeps the full plan → review → code → PR flow. There is no
+(`/oc [CHAT] …`) are answered by the separate lightweight `chat.yml`
+workflow in the private console repo — no clone, no Flutter setup, no
+plan/review/builder, no PR, no build; just recent history + one fast
+model + reply, usually under a minute — while Task mode keeps the full
+plan → review → code → PR flow. There is no
 separate app account system — this app is for its owner only. (The bot
 backend in the private console repo currently targets Sonora; point the
 app at another repo once a console is set up there.)
