@@ -58,10 +58,14 @@ The app has four bottom tabs:
 - **Menu** — project type preset (**Android / Web / Desktop / Other**),
   target repository dropdown (your repos, no typing), console-issue
   dropdown, command-prefix dropdown (`/oc` by default), auto-merge
-  toggle (on by default), build-tracking dropdowns (installed workflow
-  files, release tags, release assets — fetched from the target repo),
+  toggle (on by default), a separate **Build repository** dropdown
+  (where code/PRs/builds live, e.g. `sonora` — distinct from the target
+  console repo), build-tracking dropdowns (installed workflow files,
+  release tags and APK files fetched from the build repo),
   **Install workflow** button (adds the matching `.github/workflows/`
-  template to the target repo via the GitHub API), and clear-history.
+  template to the build repo via the GitHub API), show-tutorial-again,
+  and clear-history. A short Next/Back tutorial also shows on first
+  launch.
 
 Chats are stored on GitHub as console-issue comments, not only on the
 phone: the bot keeps working on GitHub's cloud runners while the app is

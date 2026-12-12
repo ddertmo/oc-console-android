@@ -207,6 +207,10 @@ class _ConsolePageState extends State<ConsolePage> {
   final _workflowController = TextEditingController(text: 'build-apk.yml');
   final _tagController = TextEditingController(text: 'apk-latest');
   final _assetController = TextEditingController(text: 'Sonora-latest.apk');
+  // Build repository (where code/PRs/builds/releases live) — separate from
+  // the target/console repository above where tasks are sent.
+  final _buildOwner = TextEditingController(text: 'ddertmo');
+  final _buildRepo = TextEditingController(text: 'sonora');
 
   final FlutterSecureStorage _secure = const FlutterSecureStorage();
 
@@ -290,6 +294,8 @@ class _ConsolePageState extends State<ConsolePage> {
   bool get _connected => _accessToken.isNotEmpty;
 
   String get _slug => '${_owner.text.trim()}/${_repo.text.trim()}';
+  String get _buildSlug =>
+      '${_buildOwner.text.trim()}/${_buildRepo.text.trim()}';
   int get _issueNumber => int.tryParse(_issue.text.trim()) ?? 1;
 
   @override
@@ -310,6 +316,8 @@ class _ConsolePageState extends State<ConsolePage> {
     _workflowController.dispose();
     _tagController.dispose();
     _assetController.dispose();
+    _buildOwner.dispose();
+    _buildRepo.dispose();
     super.dispose();
   }
 
@@ -330,6 +338,8 @@ class _ConsolePageState extends State<ConsolePage> {
     _assetController.text =
         prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
     _apkAsset = _assetController.text.trim();
+    _buildOwner.text = prefs.getString('build_owner') ?? 'ddertmo';
+    _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
     _projectType = prefs.getString('project_type') ?? 'android';
     _hiddenIds.addAll(
@@ -349,6 +359,9 @@ class _ConsolePageState extends State<ConsolePage> {
     }
     final slug = '${_owner.text.trim()}/${_repo.text.trim()}';
     if (!_repoOptions.contains(slug)) _repoOptions.insert(0, slug);
+    if (!_repoOptions.contains(_buildSlug)) {
+      _repoOptions.insert(0, _buildSlug);
+    }
 
     // Non-sensitive profile cache for instant display on startup.
     final cachedLogin = prefs.getString('gh_login');
@@ -387,6 +400,11 @@ class _ConsolePageState extends State<ConsolePage> {
       _loadRepoOptions();
     }
     unawaited(_checkForUpdate());
+    if ((prefs.getBool('tutorial_seen') ?? false) == false) {
+      WidgetsBinding.instance.addPostFrameCallback(
+        (_) => _showTutorial(),
+      );
+    }
   }
 
   Future<void> _save() async {
@@ -408,6 +426,8 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setString('release_tag', _releaseTag);
     _apkAsset = _assetController.text.trim();
     await prefs.setString('apk_asset', _apkAsset);
+    await prefs.setString('build_owner', _buildOwner.text.trim());
+    await prefs.setString('build_repo', _buildRepo.text.trim());
     await prefs.setBool('auto_merge', _autoMerge);
     await prefs.setString('project_type', _projectType);
   }
@@ -1626,7 +1646,8 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   void _applyProjectType(String type) {
-    final repoName = _repo.text.trim().isEmpty ? 'app' : _repo.text.trim();
+    final repoName =
+        _buildRepo.text.trim().isEmpty ? 'app' : _buildRepo.text.trim();
     setState(() => _projectType = type);
     switch (type) {
       case 'web':
@@ -1658,9 +1679,9 @@ class _ConsolePageState extends State<ConsolePage> {
     if (!_connected || _buildOptionsLoading) return;
     setState(() => _buildOptionsLoading = true);
     try {
-      // Installed workflows in the target repo.
+      // Installed workflows in the build repo.
       var res = await _authedGet(
-        Uri.parse('https://api.github.com/repos/$_slug/actions/workflows?per_page=100'),
+        Uri.parse('https://api.github.com/repos/$_buildSlug/actions/workflows?per_page=100'),
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -1675,9 +1696,9 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
 
-      // Release tags in the target repo.
+      // Release tags in the build repo.
       res = await _authedGet(
-        Uri.parse('https://api.github.com/repos/$_slug/releases?per_page=20'),
+        Uri.parse('https://api.github.com/repos/$_buildSlug/releases?per_page=20'),
       );
       if (res.statusCode == 200) {
         final releases = (jsonDecode(res.body) as List).cast<dynamic>();
@@ -1733,7 +1754,7 @@ class _ConsolePageState extends State<ConsolePage> {
     try {
       final res = await _authedGet(
         Uri.parse(
-          'https://api.github.com/repos/$_slug/releases/tags/${Uri.encodeComponent(tag)}',
+          'https://api.github.com/repos/$_buildSlug/releases/tags/${Uri.encodeComponent(tag)}',
         ),
       );
       if (res.statusCode != 200) return;
@@ -1743,9 +1764,21 @@ class _ConsolePageState extends State<ConsolePage> {
       for (final asset in assets) {
         if (asset is! Map) continue;
         final name = (asset['name'] ?? '').toString();
-        if (name.isNotEmpty && !names.contains(name)) names.add(name);
+        // Only installable APK files are choices here.
+        if (name.toLowerCase().endsWith('.apk') &&
+            !names.contains(name)) {
+          names.add(name);
+        }
       }
-      final current = _assetController.text.trim();
+      var current = _assetController.text.trim();
+      if (current.isEmpty && names.length > 1) {
+        // Auto-pick the first real APK so the dropdown is never stuck
+        // on "(none)" for an app repository.
+        current = names[1];
+        _assetController.text = current;
+        _apkAsset = current;
+        _save();
+      }
       if (current.isNotEmpty && !names.contains(current)) {
         names.insert(1, current);
       }
@@ -1763,7 +1796,7 @@ class _ConsolePageState extends State<ConsolePage> {
         title: Text('Install ${template.fileName}?'),
         content: Text(
           'This ${template.label} workflow will be created or updated in '
-          '$_slug at .github/workflows/${template.fileName}. '
+          '$_buildSlug at .github/workflows/${template.fileName}. '
           'It runs on pushes to main after a merge.',
           style: const TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
@@ -1783,7 +1816,7 @@ class _ConsolePageState extends State<ConsolePage> {
     setState(() => _installingWorkflow = true);
     try {
       final uri = Uri.parse(
-        'https://api.github.com/repos/$_slug/contents/.github/workflows/${template.fileName}',
+        'https://api.github.com/repos/$_buildSlug/contents/.github/workflows/${template.fileName}',
       );
       String? sha;
       final existing = await _authedGet(uri);
@@ -1805,7 +1838,7 @@ class _ConsolePageState extends State<ConsolePage> {
         _workflowController.text = template.fileName;
         await _save();
         if (mounted) setState(() {});
-        _setStatus('${template.fileName} installed in $_slug.');
+        _setStatus('${template.fileName} installed in $_buildSlug.');
       } else {
         _setStatus(
           'Could not install workflow (${res.statusCode}): ${_errorMessage(res)}',
@@ -1853,10 +1886,175 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
+  Future<void> _showTutorial() async {
+    if (!mounted) return;
+    const pages = <(IconData, String, String)>[
+      (
+        Icons.waving_hand_outlined,
+        'Welcome to OC Console',
+        'Give OpenCode tasks from your phone — bugs, features, screenshots — '
+            'and watch the work happen.\n\n'
+            'Two repositories matter:\n'
+            '• Target = where tasks are sent (your console)\n'
+            '• Build = where code, pull requests and builds live (e.g. sonora)',
+      ),
+      (
+        Icons.edit_note,
+        '1. Task — send a job',
+        'Type ONE bug or feature, attach 1–3 screenshots of that exact '
+            'problem, then tap Send.\n\n'
+            'The bot reads your words + screenshots, plans, reuses existing '
+            'code/open-source patterns, then codes.',
+      ),
+      (
+        Icons.bolt,
+        '2. Status — chat & tracking',
+        'Your messages and the bot’s replies stay here like a chat, saved '
+            'on GitHub.\n\n'
+            'The bot keeps working while this app is closed. Reopen the app '
+            'and pull down to refresh — everything is still here.\n\n'
+            'Delete only hides an item on this phone; GitHub is never changed.',
+      ),
+      (
+        Icons.merge_type,
+        '3. Merge & build — right here',
+        'When the bot is Done with a pull request, tap Merge PR in Status '
+            '(or turn on Auto-merge in Menu).\n\n'
+            'You’ll see Building… then a Download button here — no need to '
+            'visit GitHub links.',
+      ),
+      (
+        Icons.person_outline,
+        '4. Profile — token login',
+        'Tap “Make new token”, tap Generate on GitHub, copy the token, '
+            'paste it in Profile, tap Connect.\n\n'
+            'The app loads your name/avatar and keeps the token only on '
+            'this phone, in secure storage.',
+      ),
+      (
+        Icons.menu,
+        '5. Menu — projects & builds',
+        'Pick Project type (Android / Web / Desktop / Other), then choose '
+            'repositories and build files from dropdowns — no typing.\n\n'
+            '“Install workflow” adds that project’s .yml build file to the '
+            'build repo. The command prefix (/oc) can be changed here too.',
+      ),
+    ];
+
+    var current = 0;
+    final pageController = PageController();
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) {
+        return StatefulBuilder(
+          builder: (context, setDialogState) {
+            final isLast = current == pages.length - 1;
+            return AlertDialog(
+              backgroundColor: const Color(0xFF0E1319),
+              contentPadding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+              content: SizedBox(
+                width: double.maxFinite,
+                height: 340,
+                child: Column(
+                  children: [
+                    Align(
+                      alignment: Alignment.centerRight,
+                      child: TextButton(
+                        onPressed: () => Navigator.of(dialogContext).pop(),
+                        child: const Text('Skip'),
+                      ),
+                    ),
+                    Expanded(
+                      child: PageView(
+                        controller: pageController,
+                        onPageChanged: (index) =>
+                            setDialogState(() => current = index),
+                        children: [
+                          for (final (icon, title, body) in pages)
+                            Padding(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 4,
+                              ),
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  Icon(icon, size: 44, color: _accent),
+                                  const SizedBox(height: 14),
+                                  Text(
+                                    title,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      fontSize: 18,
+                                      fontWeight: FontWeight.w800,
+                                    ),
+                                  ),
+                                  const SizedBox(height: 10),
+                                  Text(
+                                    body,
+                                    textAlign: TextAlign.center,
+                                    style: const TextStyle(
+                                      color: _muted,
+                                      fontSize: 13.5,
+                                      height: 1.55,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    Text(
+                      '${current + 1} / ${pages.length}',
+                      style: const TextStyle(color: _muted, fontSize: 12),
+                    ),
+                    const SizedBox(height: 8),
+                  ],
+                ),
+              ),
+              actions: [
+                if (current > 0)
+                  TextButton(
+                    onPressed: () => pageController.previousPage(
+                      duration: const Duration(milliseconds: 250),
+                      curve: Curves.ease,
+                    ),
+                    child: const Text('Back'),
+                  ),
+                FilledButton(
+                  onPressed: () {
+                    if (isLast) {
+                      Navigator.of(dialogContext).pop();
+                    } else {
+                      pageController.nextPage(
+                        duration: const Duration(milliseconds: 250),
+                        curve: Curves.ease,
+                      );
+                    }
+                  },
+                  child: Text(isLast ? 'Done' : 'Next'),
+                ),
+              ],
+            );
+          },
+        );
+      },
+    );
+    pageController.dispose();
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('tutorial_seen', true);
+    } catch (_) {}
+  }
+
   Widget _buildMenuTab() {
     final slug = _slug;
     final options =
         _repoOptions.contains(slug) ? _repoOptions : [slug, ..._repoOptions];
+    final buildOptions = _repoOptions.contains(_buildSlug)
+        ? _repoOptions
+        : [_buildSlug, ..._repoOptions];
     final template =
         workflowTemplates[_projectType] ?? androidWorkflowTemplate;
     final issueOpts = _issueOptions.any((o) => o.number == _issueNumber)
@@ -2112,6 +2310,51 @@ class _ConsolePageState extends State<ConsolePage> {
                   style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
                 ),
                 const SizedBox(height: 10),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    const Text(
+                      'Build repository',
+                      style: TextStyle(color: _muted, fontSize: 12),
+                    ),
+                    DropdownButton<String>(
+                      value: buildOptions.contains(_buildSlug)
+                          ? _buildSlug
+                          : buildOptions.first,
+                      isExpanded: true,
+                      underline: Container(height: 1, color: _border),
+                      items: [
+                        for (final name in buildOptions)
+                          DropdownMenuItem(
+                            value: name,
+                            child: Text(
+                              name,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                      ],
+                      onChanged: (value) async {
+                        if (value == null) return;
+                        final parts = value.split('/');
+                        if (parts.length == 2) {
+                          _buildOwner.text = parts[0];
+                          _buildRepo.text = parts[1];
+                        }
+                        await _save();
+                        if (!mounted) return;
+                        setState(() {});
+                        _setStatus('Build repository set to $value');
+                        unawaited(_loadBuildOptions());
+                      },
+                    ),
+                    const Text(
+                      'Where code, pull requests and builds live — usually '
+                      'different from Target repository above.',
+                      style: TextStyle(color: _muted, fontSize: 11.5),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
                 _menuDropdown(
                   label: 'Build workflow file',
                   value: _workflowController.text.trim(),
@@ -2195,6 +2438,12 @@ class _ConsolePageState extends State<ConsolePage> {
                   onPressed: _replies.isEmpty ? null : _clearAllActivity,
                   icon: const Icon(Icons.delete_outline, size: 18),
                   label: const Text('Clear all activity here'),
+                ),
+                const SizedBox(height: 10),
+                OutlinedButton.icon(
+                  onPressed: _showTutorial,
+                  icon: const Icon(Icons.school_outlined, size: 18),
+                  label: const Text('Show tutorial again'),
                 ),
               ],
             ),
