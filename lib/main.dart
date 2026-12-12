@@ -287,13 +287,15 @@ class RunJobInfo {
 /// Parses the `jobs` array from `GET .../actions/runs/{id}/jobs`.
 List<RunJobInfo> parseRunJobs(dynamic decoded) {
   if (decoded is! Map) return const [];
-  final jobs = (decoded['jobs'] as List?) ?? const [];
+  final jobsRaw = decoded['jobs'];
+  final jobs = jobsRaw is List ? jobsRaw : const [];
   final parsed = <RunJobInfo>[];
   for (final item in jobs) {
     if (item is! Map) continue;
     final conclusion = (item['conclusion'] ?? '').toString().trim();
     final steps = <RunStepInfo>[];
-    for (final step in ((item['steps'] as List?) ?? const [])) {
+    final stepsRaw = item['steps'];
+    for (final step in (stepsRaw is List ? stepsRaw : const [])) {
       if (step is! Map) continue;
       final stepConclusion = (step['conclusion'] ?? '').toString().trim();
       steps.add(
