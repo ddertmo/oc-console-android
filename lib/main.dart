@@ -1707,7 +1707,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ));
         }
         if (!options.any((o) => o.number == _issueNumber)) {
-          options.insert((number: _issueNumber, title: 'Console'));
+          options.insert(0, (number: _issueNumber, title: 'Console'));
         }
         if (options.isNotEmpty) {
           _issueOptions
@@ -1923,7 +1923,7 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                   ],
                   selected: {_projectType},
-                  onShowSelectedIcon: false,
+                  showSelectedIcon: false,
                   onSelectionChanged: (selection) =>
                       _applyProjectType(selection.first),
                   style: SegmentedButton.styleFrom(
@@ -2204,6 +2204,247 @@ class _ConsolePageState extends State<ConsolePage> {
         _buildFooter(),
       ],
     );
+  }
+
+  String _cleanBody(String value) {
+    var text = value.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
+    text = text.replaceAll(
+      RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
+      '',
+    );
+    text = text.replaceAll(RegExp(r'<[^>]+>'), '');
+    const skipExact = {'✅ Done', '❌ Failed', '⏳ Working on it...', '⏳ Working on it…'};
+    final lines = <String>[];
+    for (final raw in text.split('\n')) {
+      var line = raw.trim();
+      if (line.isEmpty) continue;
+      if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
+          .hasMatch(line)) {
+        continue;
+      }
+      if (RegExp(r'^https://github\.com/\S+/actions/runs/\d+\s*$')
+          .hasMatch(line)) {
+        continue;
+      }
+      if (RegExp(r'^https://github\.com/\S+/pull/\d+\s*$').hasMatch(line)) {
+        continue;
+      }
+      if (line.contains('/releases/download/')) continue;
+      line = line.replaceAll(
+        RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
+        '',
+      );
+      line = line.replaceAll(
+        RegExp(r'https://github\.com/\S+/pull/\d+'),
+        '',
+      );
+      line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
+      line = line.replaceAll('**', '').replaceAll('`', '');
+      line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
+      line = line.replaceAll(RegExp(r'[:\s]+$'), '');
+      if (line.isEmpty || skipExact.contains(line)) continue;
+      lines.add(line);
+    }
+    if (lines.isEmpty) return '';
+    // Strip the command that started the message ("/oc …" -> "…").
+    if (lines.first.startsWith('/')) {
+      final space = lines.first.indexOf(' ');
+      if (space > 0) {
+        lines[0] = lines.first.substring(space + 1).trim();
+      } else {
+        lines.removeAt(0);
+      }
+      lines.removeWhere((l) => l.isEmpty);
+      if (lines.isEmpty) return '';
+    }
+    var out = lines.join('\n');
+    if (out.length > 700) out = '${out.substring(0, 700)}…';
+    return out;
+  }
+
+  Future<void> _deleteActivity(_Reply reply) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Delete this activity?'),
+        content: const Text(
+          'This only hides it in this app on this phone.\n\n'
+          'The task, replies, pull request and builds on GitHub are '
+          'NOT deleted or changed.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    if (reply.id != 0 && !_hiddenIds.contains(reply.id)) {
+      _hiddenIds.add(reply.id);
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'hidden_comment_ids',
+        _hiddenIds.toList(),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      _replies.removeWhere(
+        (r) => reply.id != 0 ? r.id == reply.id : r.url == reply.url,
+      );
+    });
+  }
+
+  Future<void> _clearAllActivity() async {
+    if (_replies.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Clear all activity here?'),
+        content: const Text(
+          'This only hides your task history in this app on this phone.\n\n'
+          'Everything on GitHub — tasks, replies, pull requests and '
+          'builds — stays exactly as it is.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Clear here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    for (final reply in _replies) {
+      if (reply.id != 0) _hiddenIds.add(reply.id);
+    }
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setStringList('hidden_comment_ids', _hiddenIds.toList());
+    if (!mounted) return;
+    setState(_replies.clear);
+  }
+
+  String _releaseDownloadUrl(String prUrl) {
+    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
+        .firstMatch(prUrl);
+    if (match == null) return prUrl;
+    final base = 'https://github.com/${match[1]}/${match[2]}';
+    if (_apkAsset.trim().isEmpty) return '$base/releases/latest';
+    return '$base/releases/download/$_releaseTag/$_apkAsset';
+  }
+
+  Future<void> _mergePr(String prUrl, {bool automatic = false}) async {
+    if (_mergingPrs.contains(prUrl) || _mergedPrs.contains(prUrl)) return;
+    final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/(\d+)')
+        .firstMatch(prUrl);
+    if (match == null) return;
+    setState(() => _mergingPrs.add(prUrl));
+    try {
+      final res = await _authedPut(
+        Uri.parse(
+          'https://api.github.com/repos/${match[1]}/${match[2]}/pulls/${match[3]}/merge',
+        ),
+        jsonEncode({}),
+      );
+      if (res.statusCode >= 200 && res.statusCode < 300) {
+        _mergedPrs.add(prUrl);
+        _mergeTimes[prUrl] = DateTime.now().toUtc().toIso8601String();
+        _mergeErrors.remove(prUrl);
+        final prefs = await SharedPreferences.getInstance();
+        await prefs.setStringList('merged_prs', _mergedPrs.toList());
+        await prefs.setString('merge_times', jsonEncode(_mergeTimes));
+        if (mounted) {
+          setState(() {});
+          _setStatus(
+            automatic
+                ? 'Pull request merged. Building…'
+                : 'Merged. Building…',
+          );
+        }
+        await _pollBuilds();
+      } else {
+        _mergeErrors[prUrl] =
+            'Merge failed (${res.statusCode}): ${_errorMessage(res)}';
+        if (mounted) setState(() {});
+      }
+    } catch (e) {
+      _mergeErrors[prUrl] = 'Merge failed: $e';
+      if (mounted) setState(() {});
+    } finally {
+      _mergingPrs.remove(prUrl);
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _pollBuilds() async {
+    if (_pollingBuilds || _buildWorkflow.trim().isEmpty) return;
+    final pending = _mergedPrs
+        .where((u) => _buildByPr[u]?.status != 'completed')
+        .toList(growable: false);
+    if (pending.isEmpty) return;
+    _pollingBuilds = true;
+    try {
+      for (final prUrl in pending) {
+        final match =
+            RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
+                .firstMatch(prUrl);
+        if (match == null) continue;
+        final uri = Uri.parse(
+          'https://api.github.com/repos/${match[1]}/${match[2]}'
+          '/actions/workflows/${_buildWorkflow.trim()}/runs?per_page=5',
+        );
+        final res = await _authedGet(uri);
+        if (res.statusCode != 200) continue;
+        final data = jsonDecode(res.body) as Map<String, dynamic>;
+        final runs = (data['workflow_runs'] as List?) ?? const [];
+        final mergeTime = _mergeTimes[prUrl] == null
+            ? null
+            : DateTime.tryParse(_mergeTimes[prUrl]!);
+        Map? chosen;
+        for (final run in runs) {
+          if (run is! Map) continue;
+          final created =
+              DateTime.tryParse((run['created_at'] ?? '').toString());
+          if (mergeTime == null ||
+              created == null ||
+              !created.isBefore(
+                mergeTime.subtract(const Duration(minutes: 2)),
+              )) {
+            chosen = run;
+            break;
+          }
+        }
+        chosen ??= runs.whereType<Map>().isEmpty
+            ? null
+            : runs.whereType<Map>().first;
+        if (chosen != null) {
+          _buildByPr[prUrl] = _BuildInfo(
+            status: (chosen['status'] ?? '').toString(),
+            conclusion: chosen['conclusion']?.toString(),
+            url: (chosen['html_url'] ?? '').toString(),
+          );
+        }
+      }
+      if (mounted) setState(() {});
+    } catch (_) {
+      // Build status is best-effort; the download buttons still work.
+    } finally {
+      _pollingBuilds = false;
+    }
   }
 
   Widget _buildStatusTab() {
