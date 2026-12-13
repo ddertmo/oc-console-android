@@ -115,4 +115,108 @@ void main() {
       );
     });
   });
+
+  group('reply classification (no more error chat)', () {
+    test('a chat marker must lead the body', () {
+      expect(replyBodyIsChat('💬 here is the fix'), isTrue);
+      expect(replyBodyIsChat('/oc [CHAT] \nhello'), isTrue);
+      expect(replyBodyIsChat('[CHAT] hi'), isTrue);
+      // A failed task reply that merely quotes [CHAT] is not a chat reply.
+      expect(replyBodyIsChat('❌ failed to build [CHAT] reply'), isFalse);
+    });
+
+    test('a failure must be a strong marker or lead the body', () {
+      expect(replyBodyIsFailed('❌ build failed'), isTrue);
+      expect(replyBodyIsFailed('Failed: could not merge'), isTrue);
+      // A success reply saying it fixed failed tests is not red/Failed.
+      expect(replyBodyIsFailed('✅ fixed the failed tests'), isFalse);
+    });
+  });
+
+  group('chat live preview picker', () {
+    final now = DateTime.utc(2026, 12, 13, 12, 0);
+    ({String body, bool isMine, DateTime? created}) row(
+      String body, {
+      bool isMine = false,
+      DateTime? created,
+    }) => (
+      body: body,
+      isMine: isMine,
+      created: created ?? now,
+    );
+
+    test('skips a newest failed task reply, shows the older chat reply', () {
+      final replies = [
+        row('❌ failed build that quotes [CHAT]'),
+        row('💬 the real assistant answer'),
+      ];
+      expect(
+        chatPreviewReplyIndex(replies, awaiting: false, now: now),
+        1,
+      );
+    });
+
+    test('falls back to a pending ack when no chat reply exists yet', () {
+      expect(
+        chatPreviewReplyIndex([row('Working on it…')], awaiting: true, now: now),
+        0,
+      );
+    });
+
+    test('hides a stale chat reply when nothing is pending', () {
+      final replies = [
+        row('💬 old answer', created: now.subtract(const Duration(hours: 3))),
+      ];
+      expect(
+        chatPreviewReplyIndex(replies, awaiting: false, now: now),
+        -1,
+      );
+    });
+
+    test('shows a recent chat reply when nothing is pending', () {
+      final replies = [
+        row('💬 fresh answer', created: now.subtract(const Duration(minutes: 5))),
+      ];
+      expect(
+        chatPreviewReplyIndex(replies, awaiting: false, now: now),
+        0,
+      );
+    });
+  });
+
+  group('working banner liveness', () {
+    ({String body, bool isMine}) row(String body, {bool isMine = false}) =>
+        (body: body, isMine: isMine);
+
+    test('true only for a newest bot ack', () {
+      expect(isLatestReplyWorking([row('Working on it…')]), isTrue);
+    });
+
+    test('false when the newest bot reply is done or failed', () {
+      expect(
+        isLatestReplyWorking([
+          row('✅ Done — merged'),
+          row('Working on it…'),
+        ]),
+        isFalse,
+      );
+      expect(
+        isLatestReplyWorking([
+          row('❌ Failed to build'),
+          row('Working on it…'),
+        ]),
+        isFalse,
+      );
+    });
+
+    test('false when the newest bot reply is a finished chat reply', () {
+      expect(
+        isLatestReplyWorking([
+          row('💬 all done, see the PR'),
+          row('Working on it…'),
+        ]),
+        isFalse,
+      );
+    });
+  });
 }

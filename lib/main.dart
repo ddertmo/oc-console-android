@@ -689,6 +689,70 @@ List<RunJobInfo> parseRunJobs(dynamic decoded) {
   return parsed;
 }
 
+/// A reply is a chat reply only when a chat marker *leads* the body. A task or
+/// failure reply that merely quotes `[CHAT]` mid-body must not be mislabelled
+/// as an assistant/chat reply (the "error chat" on the Task screen).
+bool replyBodyIsChat(String body) {
+  final b = body.trimLeft();
+  return b.startsWith('💬') ||
+      b.startsWith('/oc [CHAT]') ||
+      b.startsWith('/opencode [CHAT]') ||
+      b.startsWith('[CHAT]');
+}
+
+/// A strong completion marker or a leading "Done" — a success reply that says
+/// "done" mid-body is not a completion result.
+bool replyBodyIsDone(String body) =>
+    body.contains('✅') || body.trimLeft().startsWith('Done');
+
+/// A strong failure marker or a leading "Failed" — a reply saying "failed
+/// tests fixed" mid-body must not be painted red or filed under Failed.
+bool replyBodyIsFailed(String body) =>
+    body.contains('❌') || body.trimLeft().startsWith('Failed');
+
+/// Whether the newest bot reply is still an in-progress ack (not a finished
+/// chat/done/failed result). Replies are newest-first. This stops a stale
+/// "Working on it" quote from leaving a permanent live banner on screen.
+bool isLatestReplyWorking(Iterable<({String body, bool isMine})> replies) {
+  for (final r in replies) {
+    if (r.isMine) continue;
+    final body = r.body;
+    if (replyBodyIsChat(body) ||
+        replyBodyIsDone(body) ||
+        replyBodyIsFailed(body)) {
+      return false;
+    }
+    return body.contains('Working on it');
+  }
+  return false;
+}
+
+/// Index of the reply to show in the chat live preview, or -1 for none.
+/// Prefers the newest chat reply, then the newest ack. Failed/done results and
+/// stale replies (older than an hour with nothing pending) are skipped so a
+/// task error never appears as "Latest assistant reply".
+int chatPreviewReplyIndex(
+  List<({String body, bool isMine, DateTime? created})> replies, {
+  required bool awaiting,
+  required DateTime now,
+}) {
+  for (var i = 0; i < replies.length; i++) {
+    final r = replies[i];
+    if (r.isMine) continue;
+    final body = r.body;
+    if (replyBodyIsFailed(body) || replyBodyIsDone(body)) continue;
+    final isChat = replyBodyIsChat(body);
+    final isAck = body.contains('Working on it');
+    if (!isChat && !isAck) continue;
+    if (!awaiting &&
+        (r.created == null || now.difference(r.created!).inHours >= 1)) {
+      continue;
+    }
+    return i;
+  }
+  return -1;
+}
+
 class _Reply {
   const _Reply({
     required this.body,
@@ -707,13 +771,11 @@ class _Reply {
   final bool isMine;
 
   bool get isAck => body.contains('Working on it');
-  bool get isDone => body.contains('✅') || body.contains('Done');
-  bool get isFailed => body.contains('❌') || body.contains('Failed');
-  bool get isChat =>
-      body.trimLeft().startsWith('💬') ||
-      body.contains('[CHAT]') ||
-      body.trimLeft().startsWith('/oc [CHAT]') ||
-      body.trimLeft().startsWith('/opencode [CHAT]');
+  bool get isChat => replyBodyIsChat(body);
+  // Chat replies keep their Assistant label; they never double as a done or
+  // failed result, even if they happen to quote a status word or emoji.
+  bool get isDone => !isChat && replyBodyIsDone(body);
+  bool get isFailed => !isChat && replyBodyIsFailed(body);
 
   /// Ready-to-send task prepared by the chat assistant, if any.
   String? get taskPrompt => extractTaskPrompt(body);
@@ -1546,6 +1608,16 @@ class _ConsolePageState extends State<ConsolePage> {
       _status = message;
       _statusIsError = error;
     });
+  }
+
+  /// Switching context must not carry a red error from another tab/mode into
+  /// the new one. Success messages (Sent…, update progress) are kept. Call
+  /// from inside the switch's setState.
+  void _clearStaleErrorStatus() {
+    if (_statusIsError) {
+      _status = null;
+      _statusIsError = false;
+    }
   }
 
   Future<void> _open(String url) async {
@@ -2998,7 +3070,9 @@ class _ConsolePageState extends State<ConsolePage> {
   @override
   Widget build(BuildContext context) {
     final hasWorking =
-        _replies.any((r) => !r.isMine && r.isAck) ||
+        isLatestReplyWorking(
+          _replies.map((r) => (body: r.body, isMine: r.isMine)),
+        ) ||
         _runs.any((r) => r.isRunning || r.isFailure);
     return Scaffold(
       body: SafeArea(
@@ -3034,7 +3108,10 @@ class _ConsolePageState extends State<ConsolePage> {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (index) => setState(() => _tab = index),
+        onDestinationSelected: (index) => setState(() {
+          _tab = index;
+          _clearStaleErrorStatus();
+        }),
         destinations: [
           const NavigationDestination(
             icon: Icon(Icons.edit_note),
@@ -3058,10 +3135,10 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Widget _buildWorkingBanner() {
-    final working = _replies
-        .where((r) => !r.isMine && r.isAck)
-        .toList(growable: false);
-    if (working.isEmpty) return const SizedBox.shrink();
+    final working = isLatestReplyWorking(
+      _replies.map((r) => (body: r.body, isMine: r.isMine)),
+    );
+    if (!working) return const SizedBox.shrink();
     return Padding(
       padding: const EdgeInsets.only(top: 14),
       child: InkWell(
@@ -3177,9 +3254,23 @@ class _ConsolePageState extends State<ConsolePage> {
   /// task can be previewed here before it is ever sent.
   Widget _buildChatLivePreview() {
     if (_taskMode != 'chat') return const SizedBox.shrink();
-    final bot = _replies.where((r) => !r.isMine).toList(growable: false);
-    if (bot.isEmpty) return const SizedBox.shrink();
-    final latest = bot.first; // replies are sorted newest-first
+    // Replies are sorted newest-first. Pick a real chat reply (or a pending
+    // ack) — never the newest bot reply, which may be a failed task result.
+    final index = chatPreviewReplyIndex(
+      _replies
+          .map(
+            (r) => (
+              body: r.body,
+              isMine: r.isMine,
+              created: r.created,
+            ),
+          )
+          .toList(growable: false),
+      awaiting: _awaitingReply,
+      now: DateTime.now(),
+    );
+    if (index < 0) return const SizedBox.shrink();
+    final latest = _replies[index];
     final live = _awaitingReply;
     final text = _cleanBody(latest.body);
     final task = latest.taskPrompt;
@@ -3459,7 +3550,10 @@ class _ConsolePageState extends State<ConsolePage> {
               selected: {_taskMode},
               showSelectedIcon: false,
               onSelectionChanged: (selection) async {
-                setState(() => _taskMode = selection.first);
+                setState(() {
+                  _taskMode = selection.first;
+                  _clearStaleErrorStatus();
+                });
                 await _save();
                 if (mounted) setState(() {});
               },
@@ -5293,15 +5387,17 @@ class _ConsolePageState extends State<ConsolePage> {
           if (mergeTime == null ||
               created == null ||
               !created.isBefore(
-                mergeTime.subtract(const Duration(minutes: 2)),
+                mergeTime.subtract(const Duration(minutes: 10)),
               )) {
             chosen = run;
             break;
           }
         }
-        chosen ??= runs.whereType<Map>().isEmpty
-            ? null
-            : runs.whereType<Map>().first;
+        // With a known merge time, never fall back to the newest run overall:
+        // that can be the previous build, shown as a second "live" build.
+        chosen ??= (mergeTime == null && runs.whereType<Map>().isNotEmpty)
+            ? runs.whereType<Map>().first
+            : null;
         if (chosen != null) {
           _buildByPr[prUrl] = _BuildInfo(
             status: (chosen['status'] ?? '').toString(),
@@ -5413,7 +5509,9 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           const SizedBox(height: 10),
           _buildChatSwitcher(),
-          if (_taskMode == 'chat') _buildChatLivePreview(),
+          if (_taskMode == 'chat' &&
+              (_statusFilter == 'all' || _statusFilter == 'chat'))
+            _buildChatLivePreview(),
           // One selection bar for the whole inbox, above both sections, so
           // it also shows when only workflow runs are on screen.
           if (_selectionMode)
@@ -5871,7 +5969,10 @@ class _ConsolePageState extends State<ConsolePage> {
               selected: {_taskMode},
               showSelectedIcon: false,
               onSelectionChanged: (selection) {
-                setState(() => _taskMode = selection.first);
+                setState(() {
+                  _taskMode = selection.first;
+                  _clearStaleErrorStatus();
+                });
                 _save();
               },
               style: SegmentedButton.styleFrom(
