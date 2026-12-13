@@ -225,17 +225,12 @@ String workflowRunKey(String repoSlug, int id) => '$repoSlug#$id';
 
 /// Stable identity of a chat/task activity card for local bulk selection.
 /// Mirrors the id/url identity used when hiding a single activity.
-String replySelectionKey(int id, String url) =>
-    id != 0 ? 'id:$id' : 'url:$url';
+String replySelectionKey(int id, String url) => id != 0 ? 'id:$id' : 'url:$url';
 
 /// Inclusive slice of [ordered] between keys [a] and [b] (either direction).
 /// Returns an empty list if either key is not present. Used by hold-and-drag
 /// selection across the visible activity cards.
-List<String> selectionKeysBetween(
-  List<String> ordered,
-  String a,
-  String b,
-) {
+List<String> selectionKeysBetween(List<String> ordered, String a, String b) {
   final start = ordered.indexOf(a);
   final end = ordered.indexOf(b);
   if (start < 0 || end < 0) return const <String>[];
@@ -347,7 +342,8 @@ bool workflowRunMatchesChat(
   String chatTitle,
   String consoleSlug,
 ) {
-  final slug = chatRepoSlug(chatNumber, consoleSlug) ??
+  final slug =
+      chatRepoSlug(chatNumber, consoleSlug) ??
       chatRepoSlugFromTitle(chatTitle, consoleSlug);
   if (slug == null) return false;
   return run.repoSlug.toLowerCase() == slug.toLowerCase();
@@ -2852,6 +2848,60 @@ class _ConsolePageState extends State<ConsolePage> {
               ),
             ),
             const SizedBox(height: 12),
+            Builder(
+              builder: (context) {
+                final chatTitle = _issueOptions
+                    .firstWhere(
+                      (o) => o.number == _issueNumber,
+                      orElse: () => (number: _issueNumber, title: ''),
+                    )
+                    .title;
+                Widget infoRow(IconData icon, String text) => Padding(
+                  padding: const EdgeInsets.only(bottom: 4),
+                  child: Row(
+                    children: [
+                      Icon(icon, size: 14, color: _accent),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          text,
+                          style: const TextStyle(
+                            color: _muted,
+                            fontSize: 12,
+                            height: 1.4,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                );
+
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    infoRow(
+                      Icons.send_outlined,
+                      chatTitle.isEmpty
+                          ? 'Sends to: chat #$_issueNumber'
+                          : 'Sends to: #$_issueNumber $chatTitle',
+                    ),
+                    infoRow(
+                      Icons.build_outlined,
+                      isChat
+                          ? 'Chat only — no code build'
+                          : 'Builds in: $_buildSlug',
+                    ),
+                    infoRow(
+                      Icons.smart_toy_outlined,
+                      isChat
+                          ? 'By: OpenCode assistant (auto-rotates models on limits)'
+                          : 'By: OpenCode agent — auto-rotates models if one hits its limit',
+                    ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 8),
             TextField(
               controller: _task,
               minLines: 4,
@@ -4564,14 +4614,15 @@ class _ConsolePageState extends State<ConsolePage> {
                       )
                       .title;
                 }
+
                 bool matchesFilters(WorkflowRunInfo r) =>
                     workflowRunMatchesFilter(
-                  r,
-                  chatNumber: chatFilter,
-                  chatTitle: chatTitleFor(chatFilter),
-                  consoleSlug: _slug,
-                  statusFilter: _statusFilter,
-                );
+                      r,
+                      chatNumber: chatFilter,
+                      chatTitle: chatTitleFor(chatFilter),
+                      consoleSlug: _slug,
+                      statusFilter: _statusFilter,
+                    );
 
                 // Bookmarked runs pin to the top (live data wins over the
                 // saved snapshot) and are protected from deletion.
@@ -4670,7 +4721,9 @@ class _ConsolePageState extends State<ConsolePage> {
                 final orderedKeys = filtered
                     .map((r) => replySelectionKey(r.id, r.url))
                     .toList(growable: false);
-                final bar = _selectionMode ? _buildSelectionBar(filtered) : null;
+                final bar = _selectionMode
+                    ? _buildSelectionBar(filtered)
+                    : null;
                 if (filtered.isEmpty) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -4889,6 +4942,13 @@ class _ConsolePageState extends State<ConsolePage> {
                 height: 1.45,
               ),
             ),
+            const SizedBox(height: 4),
+            Text(
+              isTask
+                  ? 'Builds in: $_buildSlug · By: OpenCode agent (auto-rotates models on limits)'
+                  : 'Chat only — no code build · By: OpenCode assistant (auto-rotates models on limits)',
+              style: const TextStyle(color: _muted, fontSize: 12, height: 1.45),
+            ),
             const SizedBox(height: 12),
             SegmentedButton<String>(
               segments: const [
@@ -5104,169 +5164,175 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                 ],
               ),
-          if (clean.isNotEmpty) ...[
-            const SizedBox(height: 6),
-            Text(
-              clean,
-              style: const TextStyle(
-                fontSize: 13,
-                height: 1.55,
-                color: Color(0xFFC9D1D9),
-              ),
-            ),
-          ],
-          if (!reply.isMine && pr != null) ...[
-            const SizedBox(height: 10),
-            if (merged)
-              Row(
-                children: [
-                  const Icon(Icons.check_circle, size: 18, color: _accent),
-                  const SizedBox(width: 6),
-                  const Text(
-                    'Merged',
-                    style: TextStyle(
-                      color: _accent,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                    ),
+              if (clean.isNotEmpty) ...[
+                const SizedBox(height: 6),
+                Text(
+                  clean,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.55,
+                    color: Color(0xFFC9D1D9),
                   ),
-                ],
-              )
-            else
-              Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                children: [
-                  FilledButton.icon(
-                    onPressed: merging
-                        ? null
-                        : () {
-                            _mergeErrors.remove(pr);
-                            _mergePr(pr);
-                          },
-                    icon: merging
-                        ? const SizedBox(
-                            width: 16,
-                            height: 16,
-                            child: CircularProgressIndicator(strokeWidth: 2),
-                          )
-                        : const Icon(Icons.merge_type, size: 18),
-                    label: Text(merging ? 'Merging…' : 'Merge PR'),
-                  ),
-                  TextButton.icon(
-                    onPressed: () => _showPrDetail(pr),
-                    icon: const Icon(Icons.visibility_outlined, size: 16),
-                    label: const Text('PR details'),
-                  ),
-                ],
-              ),
-            if (merged) ...[
-              const SizedBox(height: 8),
-              if (build != null && build.status != 'completed')
-                const Row(
-                  children: [
-                    SizedBox(
-                      width: 16,
-                      height: 16,
-                      child: CircularProgressIndicator(strokeWidth: 2),
-                    ),
-                    SizedBox(width: 8),
-                    Text(
-                      'Building…',
-                      style: TextStyle(color: _amber, fontSize: 13),
-                    ),
-                  ],
-                )
-              else if (build != null && build.conclusion == 'success')
-                FilledButton.icon(
-                  onPressed: () => _open(_releaseDownloadUrl(pr)),
-                  icon: const Icon(Icons.download, size: 18),
-                  label: Text(
-                    _apkAsset.trim().isEmpty
-                        ? 'Open latest release'
-                        : 'Download APK',
-                  ),
-                )
-              else if (build != null && build.status == 'completed')
-                Wrap(
-                  spacing: 8,
-                  children: [
-                    const Text(
-                      'Build failed',
-                      style: TextStyle(color: _red, fontSize: 13),
-                    ),
-                    if (build.url != null && build.url!.isNotEmpty)
+                ),
+              ],
+              if (!reply.isMine && pr != null) ...[
+                const SizedBox(height: 10),
+                if (merged)
+                  Row(
+                    children: [
+                      const Icon(Icons.check_circle, size: 18, color: _accent),
+                      const SizedBox(width: 6),
+                      const Text(
+                        'Merged',
+                        style: TextStyle(
+                          color: _accent,
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ],
+                  )
+                else
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton.icon(
+                        onPressed: merging
+                            ? null
+                            : () {
+                                _mergeErrors.remove(pr);
+                                _mergePr(pr);
+                              },
+                        icon: merging
+                            ? const SizedBox(
+                                width: 16,
+                                height: 16,
+                                child: CircularProgressIndicator(
+                                  strokeWidth: 2,
+                                ),
+                              )
+                            : const Icon(Icons.merge_type, size: 18),
+                        label: Text(merging ? 'Merging…' : 'Merge PR'),
+                      ),
                       TextButton.icon(
-                        onPressed: () => _showRunDetailForUrl(build.url!),
-                        icon: const Icon(Icons.timeline_outlined, size: 16),
-                        label: const Text('Build details'),
+                        onPressed: () => _showPrDetail(pr),
+                        icon: const Icon(Icons.visibility_outlined, size: 16),
+                        label: const Text('PR details'),
+                      ),
+                    ],
+                  ),
+                if (merged) ...[
+                  const SizedBox(height: 8),
+                  if (build != null && build.status != 'completed')
+                    const Row(
+                      children: [
+                        SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        ),
+                        SizedBox(width: 8),
+                        Text(
+                          'Building…',
+                          style: TextStyle(color: _amber, fontSize: 13),
+                        ),
+                      ],
+                    )
+                  else if (build != null && build.conclusion == 'success')
+                    FilledButton.icon(
+                      onPressed: () => _open(_releaseDownloadUrl(pr)),
+                      icon: const Icon(Icons.download, size: 18),
+                      label: Text(
+                        _apkAsset.trim().isEmpty
+                            ? 'Open latest release'
+                            : 'Download APK',
+                      ),
+                    )
+                  else if (build != null && build.status == 'completed')
+                    Wrap(
+                      spacing: 8,
+                      children: [
+                        const Text(
+                          'Build failed',
+                          style: TextStyle(color: _red, fontSize: 13),
+                        ),
+                        if (build.url != null && build.url!.isNotEmpty)
+                          TextButton.icon(
+                            onPressed: () => _showRunDetailForUrl(build.url!),
+                            icon: const Icon(Icons.timeline_outlined, size: 16),
+                            label: const Text('Build details'),
+                          ),
+                      ],
+                    )
+                  else if (_apkAsset.trim().isNotEmpty)
+                    OutlinedButton.icon(
+                      onPressed: () => _open(_releaseDownloadUrl(pr)),
+                      icon: const Icon(Icons.download, size: 18),
+                      label: const Text('Download latest build'),
+                    ),
+                ],
+                if (mergeError != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    mergeError,
+                    style: const TextStyle(
+                      color: _red,
+                      fontSize: 12,
+                      height: 1.5,
+                    ),
+                  ),
+                ],
+              ],
+              if (reply.runUrl != null && !reply.isChat) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    onPressed: () => _showRunDetailForUrl(reply.runUrl!),
+                    icon: const Icon(Icons.timeline_outlined, size: 16),
+                    label: const Text('Run details'),
+                  ),
+                ),
+              ],
+              if (links.isNotEmpty) ...[
+                const SizedBox(height: 4),
+                Wrap(
+                  spacing: 2,
+                  children: [
+                    for (final (linkLabel, url) in links)
+                      TextButton.icon(
+                        onPressed: () => _open(url),
+                        icon: const Icon(Icons.open_in_new, size: 14),
+                        label: Text(
+                          linkLabel,
+                          style: const TextStyle(fontSize: 12),
+                        ),
                       ),
                   ],
-                )
-              else if (_apkAsset.trim().isNotEmpty)
-                OutlinedButton.icon(
-                  onPressed: () => _open(_releaseDownloadUrl(pr)),
-                  icon: const Icon(Icons.download, size: 18),
-                  label: const Text('Download latest build'),
                 ),
-            ],
-            if (mergeError != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                mergeError,
-                style: const TextStyle(color: _red, fontSize: 12, height: 1.5),
-              ),
-            ],
-          ],
-          if (reply.runUrl != null && !reply.isChat) ...[
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: TextButton.icon(
-                onPressed: () => _showRunDetailForUrl(reply.runUrl!),
-                icon: const Icon(Icons.timeline_outlined, size: 16),
-                label: const Text('Run details'),
-              ),
-            ),
-          ],
-          if (links.isNotEmpty) ...[
-            const SizedBox(height: 4),
-            Wrap(
-              spacing: 2,
-              children: [
-                for (final (linkLabel, url) in links)
-                  TextButton.icon(
-                    onPressed: () => _open(url),
-                    icon: const Icon(Icons.open_in_new, size: 14),
-                    label: Text(
-                      linkLabel,
-                      style: const TextStyle(fontSize: 12),
+              ],
+              // Chat assistant prepared a ready-to-send task from the user's
+              // description/screenshot: one tap sends it as a real task.
+              if (!reply.isMine && reply.taskPrompt != null) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _busy
+                        ? null
+                        : () => _sendTaskPrompt(reply.taskPrompt!),
+                    icon: const Icon(Icons.send_rounded, size: 16),
+                    label: const Text(
+                      'Send as Task',
+                      style: TextStyle(fontSize: 12),
                     ),
                   ),
-              ],
-            ),
-          ],
-          // Chat assistant prepared a ready-to-send task from the user's
-          // description/screenshot: one tap sends it as a real task.
-          if (!reply.isMine && reply.taskPrompt != null) ...[
-            const SizedBox(height: 4),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton.tonalIcon(
-                onPressed: _busy
-                    ? null
-                    : () => _sendTaskPrompt(reply.taskPrompt!),
-                icon: const Icon(Icons.send_rounded, size: 16),
-                label: const Text(
-                  'Send as Task',
-                  style: TextStyle(fontSize: 12),
                 ),
-              ),
-            ),
-          ],
-        ],
-      ),
-    ),
+              ],
+            ],
+          ),
+        ),
       ),
     );
   }
