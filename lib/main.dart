@@ -163,6 +163,82 @@ String? extractTaskPrompt(String body) {
   return (prompt == null || prompt.isEmpty) ? null : prompt;
 }
 
+/// Chat channels (issues) still visible after local hides. Order is stable
+/// (the order returned by GitHub / the app's presets).
+List<({int number, String title})> visibleChatChannels(
+  Iterable<({int number, String title})> options,
+  Iterable<int> hidden,
+) => options.where((o) => !hidden.contains(o.number)).toList(growable: false);
+
+/// The channel to switch to after [removedNumber] is hidden on this phone.
+/// Prefers the next visible channel, then the previous one. Returns null when
+/// no channel remains (callers must block hiding the last one).
+({int number, String title})? nextChatChannelAfterRemoval(
+  Iterable<({int number, String title})> visibleOptions,
+  int removedNumber,
+) {
+  final options = visibleOptions.toList(growable: false);
+  final i = options.indexWhere((o) => o.number == removedNumber);
+  if (options.isEmpty) return null;
+  if (i >= 0 && i + 1 < options.length) return options[i + 1];
+  if (i > 0) return options[i - 1];
+  return options.first;
+}
+
+/// Builds the exact comment body sent by the app. Used by both [_send] and the
+/// live "what will be sent" preview so the preview can never drift from the
+/// real message. Pure: no uploads, no repo detection, no side effects.
+String buildOutgoingComment({
+  required String text,
+  required bool isChat,
+  required String commandPrefix,
+  required String buildSlug,
+  required String projectType,
+  required String buildWorkflow,
+  required String releaseTag,
+  required String apkAsset,
+  Iterable<String> imageUrls = const <String>[],
+}) {
+  final buffer = StringBuffer();
+  if (isChat) {
+    buffer
+      ..writeln('$commandPrefix [CHAT] ')
+      ..writeln(text)
+      ..writeln();
+  } else {
+    final typeLabel = switch (projectType) {
+      'web' => 'Web project',
+      'desktop' => 'Desktop project',
+      'other' => 'Other project',
+      _ => 'Android app project',
+    };
+    final workflowName = buildWorkflow.trim();
+    final buildInstruction = workflowName.isEmpty
+        ? "Project type: $typeLabel. Run the repo's existing tests/checks."
+        : 'Project type: $typeLabel. Build workflow: $workflowName. '
+              'Follow existing patterns in this repo and make that workflow '
+              'pass (tests + build for this project type).';
+    final releaseLine = apkAsset.trim().isEmpty
+        ? ''
+        : ' Release tag: $releaseTag, asset: $apkAsset.';
+    buffer
+      ..writeln('$commandPrefix ')
+      ..writeln(text)
+      ..writeln()
+      ..writeln('Build repo: $buildSlug. $buildInstruction$releaseLine')
+      ..writeln();
+  }
+  if (imageUrls.isNotEmpty) {
+    buffer.writeln('Screenshots:');
+    for (final url in imageUrls) {
+      buffer.writeln(url);
+    }
+    buffer.writeln();
+  }
+  buffer.writeln('_Sent from OC Console on Android._');
+  return buffer.toString();
+}
+
 /// Finds an explicit `Build repo: owner/name` mention in free text.
 /// Returns the slug exactly as written, or null.
 String? detectExplicitBuildRepo(String text) {
@@ -649,6 +725,11 @@ class _ConsolePageState extends State<ConsolePage> {
   // History deletion is local-only: hidden IDs never show again on this phone.
   final Set<int> _hiddenIds = {};
 
+  // Chat channels removed on this phone only. The GitHub issue is never
+  // closed or deleted; the channel just disappears from this app's lists and
+  // stays gone after a refresh or restart.
+  final Set<int> _hiddenIssueNumbers = {};
+
   // Bulk select/delete of CHAT/TASKS activity cards (local hide only).
   bool _selectionMode = false;
   final Set<String> _selectedReplyKeys = {};
@@ -722,6 +803,43 @@ class _ConsolePageState extends State<ConsolePage> {
       '${_buildOwner.text.trim()}/${_buildRepo.text.trim()}';
   int get _issueNumber => int.tryParse(_issue.text.trim()) ?? 1;
 
+  /// Channels offered everywhere in the UI. A hidden current channel is never
+  /// re-inserted by the fallback, so a removed channel cannot come back.
+  List<({int number, String title})> get _chatChannelOptions {
+    final visible = visibleChatChannels(_issueOptions, _hiddenIssueNumbers);
+    if (visible.any((o) => o.number == _issueNumber) ||
+        _hiddenIssueNumbers.contains(_issueNumber)) {
+      return visible;
+    }
+    return [(number: _issueNumber, title: 'Console'), ...visible];
+  }
+
+  /// True while the assistant owes us a reply (fast polling window).
+  bool get _awaitingReply =>
+      _busy || _replies.any((r) => !r.isMine && r.isAck);
+
+  Future<void> _persistHiddenIds() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'hidden_comment_ids',
+        _hiddenIds.map((e) => e.toString()).toList(),
+      );
+    } catch (_) {
+      // Hidden state stays in memory for this session if disk fails.
+    }
+  }
+
+  Future<void> _persistHiddenIssueNumbers() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'hidden_issue_numbers',
+        _hiddenIssueNumbers.map((e) => e.toString()).toList(),
+      );
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
@@ -769,6 +887,11 @@ class _ConsolePageState extends State<ConsolePage> {
     _taskMode = prefs.getString('task_mode') ?? 'task';
     _hiddenIds.addAll(
       (prefs.getStringList('hidden_comment_ids') ?? [])
+          .map(int.tryParse)
+          .whereType<int>(),
+    );
+    _hiddenIssueNumbers.addAll(
+      (prefs.getStringList('hidden_issue_numbers') ?? [])
           .map(int.tryParse)
           .whereType<int>(),
     );
@@ -864,12 +987,25 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setString('task_mode', _taskMode);
   }
 
+  /// Self-rescheduling poll: 5s while a reply is pending (live preview feels
+  /// current), 20s otherwise. Workflow runs are refreshed every 4th tick to
+  /// avoid hammering several repos. [_refreshReplies]/[_refreshRuns] already
+  /// have in-flight guards, so a slow poll can never stack requests.
   void _startPolling() {
     _timer?.cancel();
-    _timer = Timer.periodic(const Duration(seconds: 20), (_) {
-      _refreshReplies();
-      _refreshRuns();
-    });
+    _timer = Timer(_pollDelay, _onPollTick);
+  }
+
+  Duration get _pollDelay => Duration(seconds: _awaitingReply ? 5 : 20);
+
+  int _pollTick = 0;
+
+  void _onPollTick() {
+    if (!mounted) return;
+    unawaited(_refreshReplies());
+    _pollTick++;
+    if (_pollTick % 4 == 0) unawaited(_refreshRuns());
+    _timer = Timer(_pollDelay, _onPollTick);
   }
 
   Map<String, String> _headers({bool json = false}) => {
@@ -1437,7 +1573,7 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Future<void> _renameCurrentIssue() async {
-    final current = _issueOptions
+    final current = _chatChannelOptions
         .firstWhere(
           (o) => o.number == _issueNumber,
           orElse: () => (number: _issueNumber, title: ''),
@@ -1496,6 +1632,117 @@ class _ConsolePageState extends State<ConsolePage> {
     } catch (e) {
       _setStatus('Could not rename chat: $e', error: true);
     }
+  }
+
+  /// Hides a chat channel on this phone only after confirmation. The GitHub
+  /// issue is never closed or deleted. The list updates immediately and the
+  /// choice is persisted so a refresh/restart cannot bring it back.
+  Future<void> _deleteChatChannel(int number) async {
+    final visible = visibleChatChannels(_issueOptions, _hiddenIssueNumbers);
+    if (visible.length <= 1) {
+      _setStatus(
+        'This is your last chat channel. Start a new chat before removing it.',
+        error: true,
+      );
+      return;
+    }
+    final option = visible.firstWhere(
+      (o) => o.number == number,
+      orElse: () => (number: number, title: ''),
+    );
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: Text('Remove chat #${option.number}?'),
+        content: const Text(
+          'This only hides the channel in this app on this phone.\n\n'
+          'The issue, its tasks, replies and builds on GitHub are NOT deleted '
+          'or changed. You can restore hidden channels in Menu.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Remove here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final wasCurrent = _issueNumber == number;
+    final next = nextChatChannelAfterRemoval(visible, number);
+    // Optimistic: hide it right away (and switch away if it was selected),
+    // then persist in the background.
+    setState(() {
+      _hiddenIssueNumbers.add(number);
+      _issueOptions.removeWhere((o) => o.number == number);
+      if (_runChatFilter == number) _runChatFilter = null;
+      if (wasCurrent && next != null) {
+        _issue.text = '${next.number}';
+        _replies.clear();
+      }
+      _selectionMode = false;
+      _selectedReplyKeys.clear();
+      _selectedRunKeys.clear();
+    });
+    await _persistHiddenIssueNumbers();
+    if (wasCurrent) {
+      await _save();
+      if (mounted) unawaited(_refreshReplies(manual: true));
+    }
+    if (mounted) {
+      _setStatus(
+        next == null
+            ? 'Chat #$number removed on this phone.'
+            : 'Removed. Switched to chat #${next.number}. '
+                'GitHub history is untouched.',
+      );
+    }
+  }
+
+  /// Undo the local hides: hidden activity, channels and bulk-removed runs.
+  Future<void> _restoreHidden() async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: const Text('Restore removed chats & activity?'),
+        content: const Text(
+          'Shows everything you removed on this phone again. Nothing on '
+          'GitHub is changed by this.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Restore'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    setState(() {
+      _hiddenIds.clear();
+      _hiddenIssueNumbers.clear();
+      _deletedRunKeys.clear();
+    });
+    await _persistHiddenIds();
+    await _persistHiddenIssueNumbers();
+    await _saveRunActions();
+    if (!mounted) return;
+    unawaited(_refreshReplies(manual: true));
+    unawaited(_loadBuildOptions());
+    _setStatus('Restored. Reloading…');
   }
 
   Future<void> _startNewChat() async {
@@ -1585,9 +1832,15 @@ class _ConsolePageState extends State<ConsolePage> {
       await _save();
       if (!mounted) return;
       setState(() {
+        // Show the new channel immediately (also if it was hidden before).
+        _hiddenIssueNumbers.remove(number);
+        if (!_issueOptions.any((o) => o.number == number)) {
+          _issueOptions.insert(0, (number: number, title: chatName));
+        }
         _replies.clear();
         _tab = 1;
       });
+      await _persistHiddenIssueNumbers();
       _setStatus('New chat started. Write in the reply box in the Inbox.');
       await _refreshReplies(manual: true);
     } catch (e) {
@@ -1689,47 +1942,24 @@ class _ConsolePageState extends State<ConsolePage> {
       }
 
       _setStatus('Sending task to OpenCode...');
-      final StringBuffer body;
-      if (_taskMode == 'chat') {
-        body = StringBuffer('$_commandPrefix [CHAT] ')
-          ..writeln(task)
-          ..writeln();
-      } else {
-        final typeLabel = switch (_projectType) {
-          'web' => 'Web project',
-          'desktop' => 'Desktop project',
-          'other' => 'Other project',
-          _ => 'Android app project',
-        };
-        final workflowName = _workflowController.text.trim();
-        final buildInstruction = workflowName.isEmpty
-            ? 'Project type: $typeLabel. Run the repo\'s existing tests/checks.'
-            : 'Project type: $typeLabel. Build workflow: $workflowName. '
-                  'Follow existing patterns in this repo and make that workflow '
-                  'pass (tests + build for this project type).';
-        final releaseLine = _apkAsset.trim().isEmpty
-            ? ''
-            : ' Release tag: $_releaseTag, asset: $_apkAsset.';
-        body = StringBuffer('$_commandPrefix ')
-          ..writeln(task)
-          ..writeln()
-          ..writeln('Build repo: $_buildSlug. $buildInstruction$releaseLine')
-          ..writeln();
-      }
-      if (imageUrls.isNotEmpty) {
-        body.writeln('Screenshots:');
-        for (final url in imageUrls) {
-          body.writeln(url);
-        }
-        body.writeln();
-      }
-      body.writeln('_Sent from OC Console on Android._');
+      // Same helper as the preview: what you see is exactly what is sent.
+      final body = buildOutgoingComment(
+        text: task,
+        isChat: _taskMode == 'chat',
+        commandPrefix: _commandPrefix,
+        buildSlug: _buildSlug,
+        projectType: _projectType,
+        buildWorkflow: _workflowController.text.trim(),
+        releaseTag: _releaseTag,
+        apkAsset: _apkAsset,
+        imageUrls: imageUrls,
+      );
 
       final res = await _authedPost(
         Uri.parse(
           'https://api.github.com/repos/$_slug/issues/$_issueNumber/comments',
         ),
-        jsonEncode({'body': body.toString()}),
+        jsonEncode({'body': body}),
       );
 
       if (res.statusCode != 201) {
@@ -2691,6 +2921,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 _buildHeader(),
                 const SizedBox(height: 18),
                 _buildComposer(),
+                _buildChatLivePreview(),
                 _buildWorkingBanner(),
                 _buildUpdateBanner(),
               ],
@@ -2780,6 +3011,270 @@ class _ConsolePageState extends State<ConsolePage> {
         ),
       ),
     );
+  }
+
+  /// Chat-only: shows the exact comment that [buildOutgoingComment] will send,
+  /// as the text is typed, so there are no surprises after tapping Send.
+  Widget _buildOutgoingPreview({required bool isChat, required String text}) {
+    final trimmed = text.trim();
+    if (trimmed.isEmpty) return const SizedBox.shrink();
+    final preview = buildOutgoingComment(
+      text: trimmed,
+      isChat: isChat,
+      commandPrefix: _commandPrefix,
+      buildSlug: _buildSlug,
+      projectType: _projectType,
+      buildWorkflow: _workflowController.text.trim(),
+      releaseTag: _releaseTag,
+      apkAsset: _apkAsset,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Container(
+        padding: const EdgeInsets.all(12),
+        decoration: BoxDecoration(
+          color: _blue.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(12),
+          border: Border.all(color: _blue.withValues(alpha: 0.3)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.visibility_outlined, size: 15, color: _blue),
+                SizedBox(width: 6),
+                Text(
+                  'Preview — exactly what will be sent',
+                  style: TextStyle(
+                    color: _blue,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 170),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  preview,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: Color(0xFFC9D1D9),
+                  ),
+                ),
+              ),
+            ),
+            if (_images.isNotEmpty) ...[
+              const SizedBox(height: 6),
+              Text(
+                '+ ${_images.length} screenshot(s) will be uploaded and appended.',
+                style: const TextStyle(color: _muted, fontSize: 11.5),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Chat-only live preview of the assistant's response. GitHub posts whole
+  /// comments, so this is honest "live": it shows the newest reply, refreshes
+  /// every 5s while a reply is pending, and flags the live state. A prepared
+  /// task can be previewed here before it is ever sent.
+  Widget _buildChatLivePreview() {
+    if (_taskMode != 'chat') return const SizedBox.shrink();
+    final bot = _replies.where((r) => !r.isMine).toList(growable: false);
+    if (bot.isEmpty) return const SizedBox.shrink();
+    final latest = bot.first; // replies are sorted newest-first
+    final live = _awaitingReply;
+    final text = _cleanBody(latest.body);
+    final task = latest.taskPrompt;
+    return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Container(
+        padding: const EdgeInsets.all(14),
+        decoration: BoxDecoration(
+          color: _blue.withValues(alpha: 0.06),
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: _blue.withValues(alpha: 0.32)),
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                if (live)
+                  const SizedBox(
+                    width: 15,
+                    height: 15,
+                    child: CircularProgressIndicator(
+                      strokeWidth: 2.2,
+                      color: _blue,
+                    ),
+                  )
+                else
+                  const Icon(Icons.smart_toy_outlined, size: 16, color: _blue),
+                const SizedBox(width: 8),
+                Text(
+                  live
+                      ? 'Live — assistant is responding'
+                      : 'Latest assistant reply',
+                  style: const TextStyle(
+                    color: _blue,
+                    fontSize: 12.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+                const Spacer(),
+                Text(
+                  _ago(latest.created),
+                  style: const TextStyle(color: _muted, fontSize: 11),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 170),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  text.isEmpty
+                      ? (live ? 'Waiting for the assistant…' : '(no reply text)')
+                      : text,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    height: 1.55,
+                    color: Color(0xFFC9D1D9),
+                  ),
+                ),
+              ),
+            ),
+            if (task != null) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: () => _previewTaskPrompt(task),
+                icon: const Icon(Icons.description_outlined, size: 16),
+                label: const Text('Preview prepared task'),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
+  /// Shows exactly what the assistant prepared before sending it. Cancel does
+  /// nothing, Edit loads it into the Task box (no send), Send uses the normal
+  /// send flow unchanged.
+  Future<void> _previewTaskPrompt(String prompt) async {
+    if (!mounted) return;
+    final repo = detectExplicitBuildRepo(prompt);
+    final action = await showModalBottomSheet<String>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0E1319),
+      builder: (sheetContext) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Row(
+                children: [
+                  Icon(Icons.description_outlined, size: 20, color: _accent),
+                  const SizedBox(width: 8),
+                  const Text(
+                    'Prepared task',
+                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+              const Text(
+                'This is the exact task the assistant prepared for your '
+                'request. Review it before sending.',
+                style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+              ),
+              if (repo != null) ...[
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Icon(Icons.build_outlined, size: 14, color: _accent),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        'Build repo: $repo',
+                        style: const TextStyle(
+                          color: _accent,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ],
+              const SizedBox(height: 12),
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: MediaQuery.of(sheetContext).size.height * 0.45,
+                ),
+                child: SingleChildScrollView(
+                  child: SelectableText(
+                    prompt,
+                    style: const TextStyle(
+                      fontSize: 13,
+                      height: 1.55,
+                      color: Color(0xFFC9D1D9),
+                    ),
+                  ),
+                ),
+              ),
+              const SizedBox(height: 16),
+              Row(
+                children: [
+                  TextButton(
+                    onPressed: () => Navigator.of(sheetContext).pop('cancel'),
+                    child: const Text('Cancel'),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => Navigator.of(sheetContext).pop('edit'),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('Edit'),
+                  ),
+                  const Spacer(),
+                  FilledButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () => Navigator.of(sheetContext).pop('send'),
+                    icon: const Icon(Icons.send_rounded, size: 16),
+                    label: const Text('Send as Task'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted) return;
+    if (action == 'edit') {
+      setState(() {
+        _task.text = prompt;
+        _taskMode = 'task';
+        _tab = 0;
+      });
+      await _save();
+      if (mounted) {
+        _setStatus('Loaded into the Task box. Review it, then tap Send.');
+      }
+    } else if (action == 'send') {
+      await _sendTaskPrompt(prompt);
+    }
   }
 
   Widget _buildHeader() {
@@ -2885,7 +3380,7 @@ class _ConsolePageState extends State<ConsolePage> {
             const SizedBox(height: 12),
             Builder(
               builder: (context) {
-                final chatTitle = _issueOptions
+                final chatTitle = _chatChannelOptions
                     .firstWhere(
                       (o) => o.number == _issueNumber,
                       orElse: () => (number: _issueNumber, title: ''),
@@ -2942,6 +3437,8 @@ class _ConsolePageState extends State<ConsolePage> {
               minLines: 4,
               maxLines: 12,
               textCapitalization: TextCapitalization.sentences,
+              // Keep the live "what will be sent" preview in sync per keystroke.
+              onChanged: isChat ? (_) => setState(() {}) : null,
               decoration: InputDecoration(
                 hintText: isChat
                     ? 'Ask anything… e.g. help me fix the lyrics screen, or explain this screenshot'
@@ -3011,6 +3508,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
               ],
             ),
+            if (isChat) _buildOutgoingPreview(isChat: true, text: _task.text),
             const SizedBox(height: 14),
             FilledButton.icon(
               onPressed: _busy ? null : _send,
@@ -3378,19 +3876,29 @@ class _ConsolePageState extends State<ConsolePage> {
         for (final issue in issues) {
           if (issue is! Map || issue['pull_request'] != null) continue;
           final number = (issue['number'] as num?)?.toInt();
-          if (number == null) continue;
+          // Hidden channels must never reappear on a refill.
+          if (number == null || _hiddenIssueNumbers.contains(number)) continue;
           options.add((
             number: number,
             title: (issue['title'] ?? '').toString(),
           ));
         }
-        if (!options.any((o) => o.number == _issueNumber)) {
+        // The fallback must not resurrect a hidden current channel either.
+        if (!_hiddenIssueNumbers.contains(_issueNumber) &&
+            !options.any((o) => o.number == _issueNumber)) {
           options.insert(0, (number: _issueNumber, title: 'Console'));
         }
         if (options.isNotEmpty) {
           _issueOptions
             ..clear()
             ..addAll(options);
+        }
+        // Startup repair: the saved channel may be one we hid earlier.
+        if (_hiddenIssueNumbers.contains(_issueNumber) && options.isNotEmpty) {
+          final next = options.first;
+          _issue.text = '${next.number}';
+          await _save();
+          if (mounted) unawaited(_refreshReplies(manual: true));
         }
       }
       if (mounted) setState(() {});
@@ -3718,9 +4226,7 @@ class _ConsolePageState extends State<ConsolePage> {
         ? _repoOptions
         : [_buildSlug, ..._repoOptions];
     final template = workflowTemplates[_projectType] ?? androidWorkflowTemplate;
-    final issueOpts = _issueOptions.any((o) => o.number == _issueNumber)
-        ? _issueOptions
-        : [(number: _issueNumber, title: 'Console'), ..._issueOptions];
+    final issueOpts = _chatChannelOptions;
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
       children: [
@@ -3939,6 +4445,16 @@ class _ConsolePageState extends State<ConsolePage> {
                       onPressed: _busy ? null : _renameCurrentIssue,
                       icon: const Icon(Icons.edit_outlined, size: 16),
                       label: const Text('Rename this chat channel'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : () => _deleteChatChannel(_issueNumber),
+                      icon: const Icon(Icons.delete_outline, size: 16),
+                      label: const Text('Remove this chat channel'),
+                    ),
+                    TextButton.icon(
+                      onPressed: _busy ? null : _restoreHidden,
+                      icon: const Icon(Icons.restore_outlined, size: 16),
+                      label: const Text('Restore removed chats & activity'),
                     ),
                   ],
                 ),
@@ -4227,20 +4743,21 @@ class _ConsolePageState extends State<ConsolePage> {
       ),
     );
     if (ok != true || !mounted) return;
-    if (reply.id != 0 && !_hiddenIds.contains(reply.id)) {
-      _hiddenIds.add(reply.id);
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(
-        'hidden_comment_ids',
-        _hiddenIds.map((e) => e.toString()).toList(),
-      );
-    }
+    if (reply.id != 0) _hiddenIds.add(reply.id);
+    final key = replySelectionKey(reply.id, reply.url);
+    // Remove from the visible list first so the card vanishes immediately,
+    // then persist in the background. A 20s poll can never race the removal.
     if (!mounted) return;
     setState(() {
       _replies.removeWhere(
         (r) => reply.id != 0 ? r.id == reply.id : r.url == reply.url,
       );
+      _selectedReplyKeys.remove(key);
+      _replyItemKeys.remove(key);
+      _expandedReplyKeys.remove(key);
     });
+    await _persistHiddenIds();
+    _setStatus('Removed here. GitHub history is untouched.');
   }
 
   Future<void> _clearAllActivity() async {
@@ -4272,13 +4789,17 @@ class _ConsolePageState extends State<ConsolePage> {
     for (final reply in _replies) {
       if (reply.id != 0) _hiddenIds.add(reply.id);
     }
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setStringList(
-      'hidden_comment_ids',
-      _hiddenIds.map((e) => e.toString()).toList(),
-    );
+    // Clear the list immediately; persist afterwards so the UI never waits.
     if (!mounted) return;
-    setState(_replies.clear);
+    setState(() {
+      _replies.clear();
+      _selectedReplyKeys.clear();
+      _replyItemKeys.clear();
+      _expandedReplyKeys.clear();
+      _selectionMode = false;
+    });
+    await _persistHiddenIds();
+    _setStatus('Cleared here. GitHub history is untouched.');
   }
 
   /// Leaves bulk-selection mode and forgets every selected card.
@@ -4311,29 +4832,50 @@ class _ConsolePageState extends State<ConsolePage> {
         borderRadius: BorderRadius.circular(12),
         border: Border.all(color: _accent.withValues(alpha: 0.55)),
       ),
-      child: Row(
+      // Two rows: a wrapping top row (cancel/count/select-all) and a
+      // full-width Delete. At 320dp or large text scale the old single Row
+      // clipped Delete off the right edge, so bulk delete was unreachable.
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          IconButton(
-            tooltip: 'Cancel selection',
-            visualDensity: VisualDensity.compact,
-            onPressed: _exitSelectionMode,
-            icon: const Icon(Icons.close, size: 19),
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 4,
+            runSpacing: 2,
+            children: [
+              Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  IconButton(
+                    tooltip: 'Cancel selection',
+                    visualDensity: VisualDensity.compact,
+                    onPressed: _exitSelectionMode,
+                    icon: const Icon(Icons.close, size: 19),
+                  ),
+                  const SizedBox(width: 2),
+                  Text(
+                    '$count selected',
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              TextButton(
+                onPressed: () {
+                  setState(() {
+                    _selectedReplyKeys.addAll(visibleReplyKeys);
+                    _selectedRunKeys.addAll(visibleRunKeys);
+                  });
+                },
+                child: const Text('Select All'),
+              ),
+            ],
           ),
-          const SizedBox(width: 2),
-          Text(
-            '$count selected',
-            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
-          ),
-          const Spacer(),
-          TextButton(
-            onPressed: () {
-              setState(() {
-                _selectedReplyKeys.addAll(visibleReplyKeys);
-                _selectedRunKeys.addAll(visibleRunKeys);
-              });
-            },
-            child: const Text('Select All'),
-          ),
+          const SizedBox(height: 4),
           FilledButton.icon(
             onPressed: count == 0 ? null : _deleteSelected,
             icon: const Icon(Icons.delete_outline, size: 16),
@@ -4384,7 +4926,7 @@ class _ConsolePageState extends State<ConsolePage> {
     final chatFilter = _runChatFilter;
     String chatTitleFor(int? number) {
       if (number == null) return '';
-      return _issueOptions
+      return _chatChannelOptions
           .firstWhere(
             (o) => o.number == number,
             orElse: () => (number: number, title: ''),
@@ -4473,14 +5015,8 @@ class _ConsolePageState extends State<ConsolePage> {
     final runKeys = selectedRuns.toSet();
     final removedRuns = _runs.where((r) => runKeys.contains(r.key)).toList();
     _deletedRunKeys.addAll(runKeys);
-    await _saveRunActions();
-    if (toRemove.isNotEmpty) {
-      final prefs = await SharedPreferences.getInstance();
-      await prefs.setStringList(
-        'hidden_comment_ids',
-        _hiddenIds.map((e) => e.toString()).toList(),
-      );
-    }
+    // Optimistic removal: update the visible lists before any disk IO so the
+    // delete feels instant and a background poll cannot race it.
     if (!mounted) return;
     setState(() {
       final removedReplyKeys = toRemove
@@ -4501,7 +5037,12 @@ class _ConsolePageState extends State<ConsolePage> {
       _selectedRunKeys.clear();
       _selectionMode = false;
     });
-    _setStatus('Removed ${toRemove.length + removedRuns.length} here.');
+    // Persist after the UI is already updated; failures stay in memory only.
+    await _saveRunActions();
+    if (toRemove.isNotEmpty) await _persistHiddenIds();
+    if (mounted) {
+      _setStatus('Removed ${toRemove.length + removedRuns.length} here.');
+    }
   }
 
   String _releaseDownloadUrl(String prUrl) {
@@ -4733,6 +5274,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           const SizedBox(height: 10),
           _buildChatSwitcher(),
+          if (_taskMode == 'chat') _buildChatLivePreview(),
           // One selection bar for the whole inbox, above both sections, so
           // it also shows when only workflow runs are on screen.
           if (_selectionMode)
@@ -4881,9 +5423,10 @@ class _ConsolePageState extends State<ConsolePage> {
   /// here in the Inbox instead of in Menu settings. The selected chip also
   /// filters WORKFLOW RUNS; tap it again (or All chats) to clear the filter.
   Widget _buildChatSwitcher() {
-    final options = _issueOptions.any((o) => o.number == _issueNumber)
-        ? _issueOptions
-        : [(number: _issueNumber, title: 'Console'), ..._issueOptions];
+    final options = _chatChannelOptions;
+    // Never offer to remove the last remaining channel.
+    final canRemove =
+        visibleChatChannels(_issueOptions, _hiddenIssueNumbers).length > 1;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -4913,7 +5456,7 @@ class _ConsolePageState extends State<ConsolePage> {
               }),
             ),
             for (final option in options)
-              ChoiceChip(
+              InputChip(
                 label: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 220),
                   child: Text(
@@ -4923,6 +5466,13 @@ class _ConsolePageState extends State<ConsolePage> {
                   ),
                 ),
                 selected: _runChatFilter == option.number,
+                showCheckmark: false,
+                // Clearly labelled remove affordance beside every channel.
+                tooltip: 'Remove chat #${option.number} on this phone',
+                deleteIcon: const Icon(Icons.close, size: 16),
+                onDeleted: canRemove
+                    ? () => _deleteChatChannel(option.number)
+                    : null,
                 onSelected: (_) {
                   // Ignore the bool: re-tapping the selected chip clears it.
                   setState(() {
@@ -5131,7 +5681,7 @@ class _ConsolePageState extends State<ConsolePage> {
   /// flow: Chat mode posts a plain comment, Task mode posts a real task.
   Widget _buildInboxReplyBox() {
     final isTask = _taskMode != 'chat';
-    final currentTitle = _issueOptions
+    final currentTitle = _chatChannelOptions
         .firstWhere(
           (o) => o.number == _issueNumber,
           orElse: () => (number: _issueNumber, title: ''),
@@ -5194,12 +5744,14 @@ class _ConsolePageState extends State<ConsolePage> {
               controller: _inboxReply,
               minLines: 2,
               maxLines: 5,
+              onChanged: isTask ? null : (_) => setState(() {}),
               decoration: InputDecoration(
                 hintText: isTask
                     ? 'Describe the fix or feature…'
                     : 'Write a message…',
               ),
             ),
+            if (!isTask) _buildOutgoingPreview(isChat: true, text: _inboxReply.text),
             const SizedBox(height: 12),
             FilledButton.icon(
               onPressed: _busy ? null : _sendInboxReply,
@@ -5563,7 +6115,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
               ],
               // Chat assistant prepared a ready-to-send task from the user's
-              // description/screenshot: one tap sends it as a real task.
+              // description/screenshot: preview it before sending or editing.
               if (!reply.isMine && reply.taskPrompt != null) ...[
                 const SizedBox(height: 4),
                 Align(
@@ -5571,7 +6123,7 @@ class _ConsolePageState extends State<ConsolePage> {
                   child: FilledButton.tonalIcon(
                     onPressed: _busy
                         ? null
-                        : () => _sendTaskPrompt(reply.taskPrompt!),
+                        : () => _previewTaskPrompt(reply.taskPrompt!),
                     icon: const Icon(Icons.send_rounded, size: 16),
                     label: const Text(
                       'Send as Task',
