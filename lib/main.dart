@@ -352,15 +352,49 @@ class RunStepInfo {
 class RunJobInfo {
   const RunJobInfo({
     required this.name,
+    this.id,
     this.status = '',
     this.conclusion,
     this.steps = const [],
   });
 
   final String name;
+  final int? id;
   final String status;
   final String? conclusion;
   final List<RunStepInfo> steps;
+
+  bool get isFailure => status == 'completed' && conclusion != 'success';
+}
+
+/// Pulls the meaningful error lines out of a job log so the Inbox can show
+/// *why* a run failed instead of just "Failed". Keeps the last few lines
+/// that look like errors, ANSI-stripped and capped. Pure helper.
+List<String> extractErrorLines(String logs) {
+  final ansi = RegExp(r'\x1B\[[0-9;]*[A-Za-z]');
+  bool looksLikeError(String line) {
+    final lower = line.toLowerCase();
+    return lower.contains('error') ||
+        lower.contains('failed') ||
+        lower.contains('limit') ||
+        lower.contains('unavailable') ||
+        lower.contains('denied') ||
+        lower.contains('exception') ||
+        lower.contains('fatal');
+  }
+
+  final picked = <String>[];
+  for (final raw in logs.split('\n')) {
+    final line = raw.replaceAll(ansi, '').trim();
+    if (line.isEmpty || !looksLikeError(line)) continue;
+    // GitHub's own runner annotations are noise for the user.
+    if (line.startsWith('##[')) continue;
+    picked.add(line.length > 220 ? '${line.substring(0, 220)}…' : line);
+  }
+  const maxLines = 5;
+  return picked.length <= maxLines
+      ? picked
+      : picked.sublist(picked.length - maxLines);
 }
 
 /// How many steps (across all jobs) are completed vs total, for the
@@ -436,6 +470,7 @@ List<RunJobInfo> parseRunJobs(dynamic decoded) {
     parsed.add(
       RunJobInfo(
         name: (item['name'] ?? '').toString().trim(),
+        id: int.tryParse((item['id'] ?? '').toString()),
         status: (item['status'] ?? '').toString().trim().toLowerCase(),
         conclusion: conclusion.isEmpty ? null : conclusion.toLowerCase(),
         steps: steps,
@@ -1878,6 +1913,124 @@ class _ConsolePageState extends State<ConsolePage> {
     return parseRunJobs(jsonDecode(res.body));
   }
 
+  /// Fetches a failed job's plain-text log and extracts the error lines, so
+  /// the details sheet can show *why* the run failed (not just "Failed").
+  Future<String?> _fetchJobErrorText(
+    WorkflowRunInfo run,
+    RunJobInfo job,
+  ) async {
+    final jobId = job.id;
+    if (jobId == null) return null;
+    try {
+      final res = await _authedGet(
+        Uri.parse(
+          'https://api.github.com/repos/${run.repoSlug}'
+          '/actions/jobs/$jobId/logs',
+        ),
+      );
+      if (res.statusCode != 200) return null;
+      final lines = extractErrorLines(res.body);
+      return lines.isEmpty ? null : lines.join('\n');
+    } catch (_) {
+      return null;
+    }
+  }
+
+  Widget _buildFailureReason(WorkflowRunInfo run, RunJobInfo job) {
+    return FutureBuilder<String?>(
+      future: _fetchJobErrorText(run, job),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState != ConnectionState.done) {
+          return const Padding(
+            padding: EdgeInsets.only(bottom: 14),
+            child: Text(
+              'Reading the error from the log…',
+              style: TextStyle(color: _muted, fontSize: 12),
+            ),
+          );
+        }
+        final text = snapshot.data;
+        if (text == null || text.isEmpty) return const SizedBox.shrink();
+        return Container(
+          margin: const EdgeInsets.only(bottom: 14),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: _red.withValues(alpha: 0.08),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(color: _red.withValues(alpha: 0.45)),
+          ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Row(
+                children: [
+                  Icon(Icons.error_outline, size: 16, color: _red),
+                  SizedBox(width: 6),
+                  Text(
+                    'Why it failed',
+                    style: TextStyle(
+                      color: _red,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 6),
+              SelectableText(
+                text,
+                style: const TextStyle(fontSize: 12.5, height: 1.5),
+              ),
+              const SizedBox(height: 10),
+              FilledButton.tonalIcon(
+                onPressed: () {
+                  Navigator.of(context).pop();
+                  _fixFailedRun(run, job, text);
+                },
+                icon: const Icon(Icons.handyman_outlined, size: 16),
+                label: const Text('Fix this'),
+              ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  /// "Fix this" on a failure reason: sends the run context + exact error
+  /// lines to the agent as a real task in the current chat, so it can
+  /// investigate and fix the cause (auto-merge/PR flow as usual).
+  Future<void> _fixFailedRun(
+    WorkflowRunInfo run,
+    RunJobInfo job,
+    String errorText,
+  ) async {
+    if (!mounted || _busy) return;
+    final capped = errorText.length > 1500
+        ? errorText.substring(0, 1500)
+        : errorText;
+    final prompt = StringBuffer()
+      ..writeln('Fix this failed workflow run:')
+      ..writeln('Repo: ${run.repoSlug}')
+      ..writeln(
+        'Run: ${run.title.isEmpty ? run.name : run.title} '
+        '#${run.id} (${run.url})',
+      )
+      ..writeln('Failed job: ${job.name}')
+      ..writeln('Error:')
+      ..writeln(capped)
+      ..writeln()
+      ..writeln('Find the cause and fix it with the smallest safe change.')
+      ..writeln('Build repo: ${run.repoSlug}');
+    setState(() {
+      _task.text = prompt.toString();
+      _taskMode = 'task';
+    });
+    await _save();
+    if (!mounted) return;
+    await _send();
+  }
+
   Color _statusColor(String status, String? conclusion) {
     if (status != 'completed') return _amber;
     return conclusion == 'success' ? _accent : _red;
@@ -2157,9 +2310,18 @@ class _ConsolePageState extends State<ConsolePage> {
                       );
                     }
                     final counts = runStepCounts(jobs);
+                    RunJobInfo? failedJob;
+                    for (final j in jobs) {
+                      if (j.isFailure) {
+                        failedJob = j;
+                        break;
+                      }
+                    }
                     return Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
+                        if (failedJob != null)
+                          _buildFailureReason(run, failedJob!),
                         if (counts.total > 0) ...[
                           LinearProgressIndicator(
                             value: counts.done / counts.total,
