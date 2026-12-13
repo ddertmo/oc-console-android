@@ -39,6 +39,38 @@ Error: Process completed with exit code 1.
       expect(extractErrorLines('all good\n##[group]done'), isEmpty);
       expect(extractErrorLines(''), isEmpty);
     });
+
+    test('ignores passing test lines and strips timestamps', () {
+      const logs = '''
+2026-12-13T22:07:13.4147242Z ✅ /home/runner/work/test/app_log_test.dart: logError includes the error and a short stack
+2026-12-13T22:07:13.5952038Z ✅ /home/runner/work/test/github_device_flow_test.dart: GitHub device flow surfaces access_denied
+2026-12-13T22:10:36.3576298Z Error: The operation was canceled.
+''';
+      final lines = extractErrorLines(logs);
+      expect(lines, hasLength(1));
+      expect(lines.single, 'Error: The operation was canceled.');
+    });
+
+    test('strong errors win over weak noise lines', () {
+      const logs = '''
+Caught exception: Already watching path: /some/path
+Error: Model unavailable: opencode/muse-ember-1.1-free
+''';
+      // "Caught exception" is not strong and renders no weak match either.
+      final lines = extractErrorLines(logs);
+      expect(lines, hasLength(1));
+      expect(lines.single, contains('Model unavailable'));
+    });
+
+    test('falls back to weak lines when there is no strong error', () {
+      const logs = '''
+something failed while publishing
+usage limit reached for this model
+''';
+      final lines = extractErrorLines(logs);
+      expect(lines, hasLength(2));
+      expect(lines.last, contains('usage limit'));
+    });
   });
 
   group('RunJobInfo.isFailure', () {
