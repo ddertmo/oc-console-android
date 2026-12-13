@@ -324,16 +324,15 @@ List<String> selectableRunKeys(
   Iterable<WorkflowRunInfo> runs,
   Iterable<String> bookmarkedKeys, {
   Iterable<String> deletedKeys = const <String>{},
-}) =>
-    runs
-        .where(
-          (r) =>
-              r.isCompleted &&
-              !bookmarkedKeys.contains(r.key) &&
-              !deletedKeys.contains(r.key),
-        )
-        .map((r) => r.key)
-        .toList(growable: false);
+}) => runs
+    .where(
+      (r) =>
+          r.isCompleted &&
+          !bookmarkedKeys.contains(r.key) &&
+          !deletedKeys.contains(r.key),
+    )
+    .map((r) => r.key)
+    .toList(growable: false);
 
 /// Whether a GitHub run-DELETE status code means the run is gone: 204 (just
 /// deleted) or 404 (already gone). Any other 2xx is accepted defensively.
@@ -350,7 +349,7 @@ bool isRunDeleteSuccess(int? statusCode) =>
 /// thrown exception is recorded as a failure for that run and the loop keeps
 /// going — a single failure never hides or aborts the rest.
 Future<({List<WorkflowRunInfo> deleted, List<WorkflowRunInfo> failed})>
-    deleteRunsPermanently(
+deleteRunsPermanently(
   List<WorkflowRunInfo> runs,
   Future<int> Function(WorkflowRunInfo) deleteOne,
 ) async {
@@ -382,7 +381,8 @@ Future<({List<WorkflowRunInfo> deleted, List<WorkflowRunInfo> failed})>
   if (runCount == 0) {
     return (
       title: 'Remove $replyCount here?',
-      body: '$replyCount ${replyCount == 1 ? 'chat/task' : 'chats/tasks'} will '
+      body:
+          '$replyCount ${replyCount == 1 ? 'chat/task' : 'chats/tasks'} will '
           'only be hidden in this app on this phone.\n\n'
           'The tasks, replies, pull requests, builds and workflow runs on '
           'GitHub are NOT deleted or changed.',
@@ -956,8 +956,7 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   /// True while the assistant owes us a reply (fast polling window).
-  bool get _awaitingReply =>
-      _busy || _replies.any((r) => !r.isMine && r.isAck);
+  bool get _awaitingReply => _busy || _replies.any((r) => !r.isMine && r.isAck);
 
   Future<void> _persistHiddenIds() async {
     try {
@@ -1852,7 +1851,7 @@ class _ConsolePageState extends State<ConsolePage> {
         next == null
             ? 'Chat #$number removed on this phone.'
             : 'Removed. Switched to chat #${next.number}. '
-                'GitHub history is untouched.',
+                  'GitHub history is untouched.',
       );
     }
   }
@@ -2494,8 +2493,19 @@ class _ConsolePageState extends State<ConsolePage> {
       ..writeln('Error:')
       ..writeln(capped)
       ..writeln()
-      ..writeln('Find the cause and fix it with the smallest safe change.')
-      ..writeln('Build repo: ${run.repoSlug}');
+      ..writeln('Find the cause and fix it with the smallest safe change.');
+    if (run.repoSlug == _slug) {
+      // A console workflow run may just be the messenger for a task on
+      // another repo (the real target is in the error/push URL above).
+      // Don't blindly target the console repo in that case.
+      prompt.writeln(
+        'Note: this was a console workflow run. Find the real target repo '
+        'from the error above (push URL or the original task\'s Build repo) '
+        'and fix that repo — unless the console workflow itself is the bug.',
+      );
+    } else {
+      prompt.writeln('Build repo: ${run.repoSlug}');
+    }
     setState(() {
       _task.text = prompt.toString();
       _taskMode = 'task';
@@ -2564,11 +2574,11 @@ class _ConsolePageState extends State<ConsolePage> {
   /// trash button and bulk delete go through this exact same GitHub request.
   Future<http.Response> _deleteRunFromGitHub(WorkflowRunInfo run) =>
       _authedDelete(
-    Uri.parse(
-      'https://api.github.com/repos/${run.repoSlug}'
-      '/actions/runs/${run.id}',
-    ),
-  );
+        Uri.parse(
+          'https://api.github.com/repos/${run.repoSlug}'
+          '/actions/runs/${run.id}',
+        ),
+      );
 
   /// Deletes a workflow run from GitHub itself (not just this phone).
   /// Bookmarked runs are refused. On success (or if GitHub says the run is
@@ -3258,13 +3268,7 @@ class _ConsolePageState extends State<ConsolePage> {
     // ack) — never the newest bot reply, which may be a failed task result.
     final index = chatPreviewReplyIndex(
       _replies
-          .map(
-            (r) => (
-              body: r.body,
-              isMine: r.isMine,
-              created: r.created,
-            ),
-          )
+          .map((r) => (body: r.body, isMine: r.isMine, created: r.created))
           .toList(growable: false),
       awaiting: _awaitingReply,
       now: DateTime.now(),
@@ -3323,7 +3327,9 @@ class _ConsolePageState extends State<ConsolePage> {
               child: SingleChildScrollView(
                 child: SelectableText(
                   text.isEmpty
-                      ? (live ? 'Waiting for the assistant…' : '(no reply text)')
+                      ? (live
+                            ? 'Waiting for the assistant…'
+                            : '(no reply text)')
                       : text,
                   style: const TextStyle(
                     fontSize: 13,
@@ -4631,7 +4637,9 @@ class _ConsolePageState extends State<ConsolePage> {
                       label: const Text('Rename this chat channel'),
                     ),
                     TextButton.icon(
-                      onPressed: _busy ? null : () => _deleteChatChannel(_issueNumber),
+                      onPressed: _busy
+                          ? null
+                          : () => _deleteChatChannel(_issueNumber),
                       icon: const Icon(Icons.delete_outline, size: 16),
                       label: const Text('Remove this chat channel'),
                     ),
@@ -5260,10 +5268,10 @@ class _ConsolePageState extends State<ConsolePage> {
         _setStatus(
           deletedCount == 0
               ? 'Could not delete ${failedRunKeys.length} $failWord from '
-                  'GitHub. They are still here.'
+                    'GitHub. They are still here.'
               : 'Deleted $deletedCount $runWord from GitHub. '
-                  '${failedRunKeys.length} could not be deleted and are still '
-                  'here.',
+                    '${failedRunKeys.length} could not be deleted and are still '
+                    'here.',
           error: true,
         );
       } else if (deletedCount > 0) {
@@ -5856,10 +5864,7 @@ class _ConsolePageState extends State<ConsolePage> {
                           '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : run.branch} · ${_ago(run.createdAt)}',
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            color: _muted,
-                            fontSize: 11.5,
-                          ),
+                          style: const TextStyle(color: _muted, fontSize: 11.5),
                         ),
                         const SizedBox(height: 4),
                         Text(
@@ -5991,7 +5996,8 @@ class _ConsolePageState extends State<ConsolePage> {
                     : 'Write a message…',
               ),
             ),
-            if (!isTask) _buildOutgoingPreview(isChat: true, text: _inboxReply.text),
+            if (!isTask)
+              _buildOutgoingPreview(isChat: true, text: _inboxReply.text),
             const SizedBox(height: 12),
             FilledButton.icon(
               onPressed: _busy ? null : _sendInboxReply,
