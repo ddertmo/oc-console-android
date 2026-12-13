@@ -315,10 +315,11 @@ List<String> selectionKeysBetween(List<String> ordered, String a, String b) {
   return ordered.sublist(from, to + 1);
 }
 
-/// Keys of workflow runs that can be picked for local bulk removal: completed
-/// (success **and** failure/cancelled), not bookmarked and not already deleted.
-/// Running runs are left alone so a half-finished build can't disappear.
-/// [bookmarkedKeys] and [deletedKeys] are checked again at delete time too.
+/// Keys of workflow runs that can be picked for bulk permanent deletion:
+/// completed (success **and** failure/cancelled), not bookmarked and not
+/// already deleted. Running runs are left alone so a half-finished build
+/// can't disappear. [bookmarkedKeys] and [deletedKeys] are checked again at
+/// delete time too.
 List<String> selectableRunKeys(
   Iterable<WorkflowRunInfo> runs,
   Iterable<String> bookmarkedKeys, {
@@ -333,6 +334,82 @@ List<String> selectableRunKeys(
         )
         .map((r) => r.key)
         .toList(growable: false);
+
+/// Whether a GitHub run-DELETE status code means the run is gone: 204 (just
+/// deleted) or 404 (already gone). Any other 2xx is accepted defensively.
+/// Pure helper so both the single and bulk delete paths share one rule.
+bool isRunDeleteSuccess(int? statusCode) =>
+    statusCode == 204 ||
+    statusCode == 404 ||
+    (statusCode != null && statusCode >= 200 && statusCode < 300);
+
+/// Deletes [runs] one at a time through [deleteOne] (which returns the GitHub
+/// status code for that run), then reports which were deleted and which
+/// failed, in input order. Sequential on purpose: no `Future.wait`, so token
+/// refreshes can't race and the API isn't hammered with 15 parallel calls. A
+/// thrown exception is recorded as a failure for that run and the loop keeps
+/// going — a single failure never hides or aborts the rest.
+Future<({List<WorkflowRunInfo> deleted, List<WorkflowRunInfo> failed})>
+    deleteRunsPermanently(
+  List<WorkflowRunInfo> runs,
+  Future<int> Function(WorkflowRunInfo) deleteOne,
+) async {
+  final deleted = <WorkflowRunInfo>[];
+  final failed = <WorkflowRunInfo>[];
+  for (final run in runs) {
+    try {
+      final statusCode = await deleteOne(run);
+      if (isRunDeleteSuccess(statusCode)) {
+        deleted.add(run);
+      } else {
+        failed.add(run);
+      }
+    } catch (_) {
+      failed.add(run);
+    }
+  }
+  return (deleted: deleted, failed: failed);
+}
+
+/// Honest wording for the bulk-delete confirmation. When runs are included
+/// the action is permanent on GitHub and the confirm button is red; chats and
+/// tasks are still only hidden on this phone. Replies-only selections keep
+/// the old local-hide wording so that behaviour is not misrepresented.
+({String title, String body, String button}) bulkDeleteCopy({
+  required int replyCount,
+  required int runCount,
+}) {
+  if (runCount == 0) {
+    return (
+      title: 'Remove $replyCount here?',
+      body: '$replyCount ${replyCount == 1 ? 'chat/task' : 'chats/tasks'} will '
+          'only be hidden in this app on this phone.\n\n'
+          'The tasks, replies, pull requests, builds and workflow runs on '
+          'GitHub are NOT deleted or changed.',
+      button: 'Remove here',
+    );
+  }
+  final runWord = runCount == 1 ? 'run' : 'runs';
+  final body = StringBuffer(
+    '$runCount $runWord will be permanently deleted from GitHub. '
+    'This cannot be undone.',
+  );
+  if (replyCount > 0) {
+    body
+      ..writeln()
+      ..writeln()
+      ..write(
+        '$replyCount ${replyCount == 1 ? 'chat/task' : 'chats/tasks'} will '
+        'only be hidden in this app on this phone — GitHub tasks, replies '
+        'and pull requests stay.',
+      );
+  }
+  return (
+    title: 'Permanently delete $runCount $runWord?',
+    body: body.toString(),
+    button: 'Delete permanently',
+  );
+}
 
 /// Serializes a run so a bookmark survives restarts (and still shows its
 /// details even if the run later drops out of the recent-runs list).
@@ -692,8 +769,9 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _refreshingRuns = false;
 
   // Bookmarked runs (snapshot per run key): protected from deletion and
-  // shown pinned at the top of WORKFLOW RUNS. Deleted run keys are hidden
-  // even if a stale list still contains them.
+  // shown pinned at the top of WORKFLOW RUNS. Deleted run keys are the
+  // tombstone for runs permanently deleted on GitHub (single trash button or
+  // bulk delete); they stay hidden even if a stale list still contains them.
   final Map<String, WorkflowRunInfo> _bookmarkedRuns = {};
   final Set<String> _deletedRunKeys = {};
 
@@ -739,7 +817,8 @@ class _ConsolePageState extends State<ConsolePage> {
 
   // Bulk select/delete of WORKFLOW RUN cards shares the same selection mode
   // as chat/tasks, but keeps its own keys and hit-test map. Runs removed this
-  // way are only hidden on this phone (never deleted from GitHub).
+  // way are permanently deleted from GitHub; only failed runs keep their
+  // selection so they stay visible and can be retried.
   final Set<String> _selectedRunKeys = {};
   final Map<String, GlobalKey> _runItemKeys = {};
 
@@ -1706,7 +1785,8 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
-  /// Undo the local hides: hidden activity, channels and bulk-removed runs.
+  /// Undo the local hides: hidden activity, channels and hidden chats/tasks.
+  /// Runs deleted permanently on GitHub cannot be brought back here.
   Future<void> _restoreHidden() async {
     final ok = await showDialog<bool>(
       context: context,
@@ -1714,8 +1794,10 @@ class _ConsolePageState extends State<ConsolePage> {
         backgroundColor: const Color(0xFF0E1319),
         title: const Text('Restore removed chats & activity?'),
         content: const Text(
-          'Shows everything you removed on this phone again. Nothing on '
-          'GitHub is changed by this.',
+          'Shows chats/tasks and channels you removed on this phone again. '
+          'Nothing on GitHub is changed by this. Runs deleted permanently '
+          'from GitHub cannot be restored — a refresh brings back only runs '
+          'that still exist there.',
           style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -1734,6 +1816,8 @@ class _ConsolePageState extends State<ConsolePage> {
     setState(() {
       _hiddenIds.clear();
       _hiddenIssueNumbers.clear();
+      // Permanently deleted runs are gone on GitHub, so clearing the
+      // tombstone cannot resurrect them — the next refresh filters them out.
       _deletedRunKeys.clear();
     });
     await _persistHiddenIds();
@@ -2403,6 +2487,17 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
+  /// Shared network core for permanent run deletion: only the DELETE call,
+  /// with no dialog, bookmark guard or local bookkeeping. Both the single
+  /// trash button and bulk delete go through this exact same GitHub request.
+  Future<http.Response> _deleteRunFromGitHub(WorkflowRunInfo run) =>
+      _authedDelete(
+    Uri.parse(
+      'https://api.github.com/repos/${run.repoSlug}'
+      '/actions/runs/${run.id}',
+    ),
+  );
+
   /// Deletes a workflow run from GitHub itself (not just this phone).
   /// Bookmarked runs are refused. On success (or if GitHub says the run is
   /// already gone) the card is removed here too and stays removed.
@@ -2442,13 +2537,8 @@ class _ConsolePageState extends State<ConsolePage> {
     );
     if (ok != true || !mounted) return;
     try {
-      final res = await _authedDelete(
-        Uri.parse(
-          'https://api.github.com/repos/${run.repoSlug}'
-          '/actions/runs/${run.id}',
-        ),
-      );
-      if (res.statusCode == 204 || res.statusCode == 404) {
+      final res = await _deleteRunFromGitHub(run);
+      if (isRunDeleteSuccess(res.statusCode)) {
         _deletedRunKeys.add(run.key);
         await _saveRunActions();
         if (!mounted) return;
@@ -4818,7 +4908,7 @@ class _ConsolePageState extends State<ConsolePage> {
 
   /// Bar shown in place of the normal list header while selecting: cancel,
   /// live count (chats/tasks + runs), select-all (visible cards only) and
-  /// delete (local hide only — never a GitHub deletion).
+  /// delete (runs permanently from GitHub, chats/tasks hidden here only).
   Widget _buildSelectionBar(
     List<String> visibleReplyKeys,
     List<String> visibleRunKeys,
@@ -4961,35 +5051,27 @@ class _ConsolePageState extends State<ConsolePage> {
     return (bookmarked: bookmarked, filtered: filtered);
   }
 
-  /// Hides every selected chat/task and workflow run locally after
-  /// confirmation. Nothing on GitHub is deleted or changed — the trash
-  /// button on a single run is still the only permanent delete.
+  /// Bulk delete from the selection bar. Selected workflow runs are
+  /// permanently deleted from GitHub through the same request as the single
+  /// trash button — only runs that actually succeed are removed here. Runs
+  /// that fail stay visible and selected for a one-tap retry. Chats/tasks are
+  /// still only hidden on this phone.
   Future<void> _deleteSelected() async {
     final selectedReplies = _selectedReplyKeys.toList(growable: false);
-    // Bookmarked runs stay protected even if a stale selection survived.
-    final selectedRuns = _selectedRunKeys
-        .where(
-          (k) =>
-              !_bookmarkedRuns.containsKey(k) && !_deletedRunKeys.contains(k),
-        )
-        .toList(growable: false);
-    final total = selectedReplies.length + selectedRuns.length;
-    if (total == 0) return;
-    final parts = <String>[
-      if (selectedReplies.isNotEmpty) '${selectedReplies.length} chats/tasks',
-      if (selectedRuns.isNotEmpty) '${selectedRuns.length} runs',
-    ];
+    final selectedRunKeys = _selectedRunKeys.toList(growable: false);
+    final copy = bulkDeleteCopy(
+      replyCount: selectedReplies.length,
+      runCount: selectedRunKeys.length,
+    );
+    if (selectedReplies.isEmpty && selectedRunKeys.isEmpty) return;
+    final hasRuns = selectedRunKeys.isNotEmpty;
     final ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF0E1319),
-        title: Text('Remove $total here?'),
+        title: Text(copy.title),
         content: Text(
-          '${parts.join(' and ')} will only be hidden in this app on this '
-          'phone.\n\n'
-          'The tasks, replies, pull requests, builds and workflow runs on '
-          'GitHub are NOT deleted or changed. To permanently delete a single '
-          'run, use its trash button.',
+          copy.body,
           style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -4998,50 +5080,106 @@ class _ConsolePageState extends State<ConsolePage> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: hasRuns
+                ? FilledButton.styleFrom(backgroundColor: _red)
+                : null,
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Remove here'),
+            child: Text(copy.button),
           ),
         ],
       ),
     );
     if (ok != true || !mounted) return;
 
-    final toRemove = _replies
+    // Re-snapshot after the dialog: a poll can run while it is open. Keep
+    // bookmarked/running/already-deleted runs protected and drop keys with no
+    // live run rather than counting them as deleted.
+    final runsByKey = {for (final r in _runs) r.key: r};
+    final runsToDelete = <WorkflowRunInfo>[];
+    for (final key in selectedRunKeys) {
+      final run = runsByKey[key];
+      if (run == null || !run.isCompleted) continue;
+      if (_bookmarkedRuns.containsKey(key) || _deletedRunKeys.contains(key)) {
+        continue;
+      }
+      runsToDelete.add(run);
+    }
+
+    // Chats/tasks are a pure local hide, independent of run delete results.
+    final repliesToHide = _replies
         .where((r) => selectedReplies.contains(replySelectionKey(r.id, r.url)))
         .toList(growable: false);
-    for (final reply in toRemove) {
+    final removedReplyKeys = repliesToHide
+        .map((r) => replySelectionKey(r.id, r.url))
+        .toSet();
+    for (final reply in repliesToHide) {
       if (reply.id != 0) _hiddenIds.add(reply.id);
     }
-    final runKeys = selectedRuns.toSet();
-    final removedRuns = _runs.where((r) => runKeys.contains(r.key)).toList();
-    _deletedRunKeys.addAll(runKeys);
-    // Optimistic removal: update the visible lists before any disk IO so the
-    // delete feels instant and a background poll cannot race it.
-    if (!mounted) return;
-    setState(() {
-      final removedReplyKeys = toRemove
-          .map((r) => replySelectionKey(r.id, r.url))
-          .toSet();
-      _replies.removeWhere(
-        (r) => removedReplyKeys.contains(replySelectionKey(r.id, r.url)),
+
+    var deletedCount = 0;
+    final failedRunKeys = <String>{};
+    if (runsToDelete.isNotEmpty) {
+      final result = await deleteRunsPermanently(
+        runsToDelete,
+        (run) async => (await _deleteRunFromGitHub(run)).statusCode,
       );
-      _runs.removeWhere((r) => runKeys.contains(r.key));
-      for (final key in removedReplyKeys) {
-        _replyItemKeys.remove(key);
-        _expandedReplyKeys.remove(key);
+      final deletedKeys = result.deleted.map((r) => r.key).toSet();
+      failedRunKeys.addAll(result.failed.map((r) => r.key));
+      deletedCount = result.deleted.length;
+
+      // Durability first, and never gated on `mounted`: a run deleted on
+      // GitHub must stay gone even if this screen closes mid-loop, and a
+      // background poll must not resurrect it.
+      _deletedRunKeys.addAll(deletedKeys);
+      if (deletedKeys.isNotEmpty) await _saveRunActions();
+      if (mounted) {
+        setState(() {
+          _runs.removeWhere((r) => deletedKeys.contains(r.key));
+          _runItemKeys.removeWhere((key, _) => deletedKeys.contains(key));
+        });
       }
-      for (final key in runKeys) {
-        _runItemKeys.remove(key);
-      }
-      _selectedReplyKeys.clear();
-      _selectedRunKeys.clear();
-      _selectionMode = false;
-    });
-    // Persist after the UI is already updated; failures stay in memory only.
-    await _saveRunActions();
-    if (toRemove.isNotEmpty) await _persistHiddenIds();
+    }
+
+    if (repliesToHide.isNotEmpty) await _persistHiddenIds();
+
+    // Stay in selection mode only when a run failed, so the surviving cards
+    // keep their selection and hit-test keys and can be retried in one tap.
+    final hasFailures = failedRunKeys.isNotEmpty;
     if (mounted) {
-      _setStatus('Removed ${toRemove.length + removedRuns.length} here.');
+      setState(() {
+        _replies.removeWhere(
+          (r) => removedReplyKeys.contains(replySelectionKey(r.id, r.url)),
+        );
+        for (final key in removedReplyKeys) {
+          _replyItemKeys.remove(key);
+          _expandedReplyKeys.remove(key);
+        }
+        _selectedReplyKeys.clear();
+        _selectedRunKeys
+          ..clear()
+          ..addAll(failedRunKeys);
+        _selectionMode = hasFailures;
+      });
+      final runWord = deletedCount == 1 ? 'run' : 'runs';
+      final failWord = failedRunKeys.length == 1 ? 'run' : 'runs';
+      if (hasFailures) {
+        _setStatus(
+          deletedCount == 0
+              ? 'Could not delete ${failedRunKeys.length} $failWord from '
+                  'GitHub. They are still here.'
+              : 'Deleted $deletedCount $runWord from GitHub. '
+                  '${failedRunKeys.length} could not be deleted and are still '
+                  'here.',
+          error: true,
+        );
+      } else if (deletedCount > 0) {
+        final hidden = repliesToHide.isEmpty
+            ? ''
+            : ' Removed ${repliesToHide.length} here.';
+        _setStatus('Deleted $deletedCount $runWord from GitHub.$hidden');
+      } else if (repliesToHide.isNotEmpty) {
+        _setStatus('Removed ${repliesToHide.length} here.');
+      }
     }
   }
 
@@ -5231,9 +5369,10 @@ class _ConsolePageState extends State<ConsolePage> {
           const Text(
             'Chats, tasks and workflow runs in one place — no GitHub visit '
             'needed. Tap a run to see its steps here. Hold any run or chat/task '
-            'to select several, then Delete to remove them here only. The '
-            'trash button on one run deletes it from GitHub for good; '
-            'bookmarked runs are protected and cannot be deleted.',
+            'to select several, then Delete permanently removes the selected '
+            'runs from GitHub; runs that fail stay here so you can retry. '
+            'Chats/tasks are only hidden on this phone. Bookmarked runs are '
+            'protected and cannot be deleted.',
             style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
           ),
           if (_lastSync != null) ...[
