@@ -239,6 +239,25 @@ List<String> selectionKeysBetween(List<String> ordered, String a, String b) {
   return ordered.sublist(from, to + 1);
 }
 
+/// Keys of workflow runs that can be picked for local bulk removal: completed
+/// (success **and** failure/cancelled), not bookmarked and not already deleted.
+/// Running runs are left alone so a half-finished build can't disappear.
+/// [bookmarkedKeys] and [deletedKeys] are checked again at delete time too.
+List<String> selectableRunKeys(
+  Iterable<WorkflowRunInfo> runs,
+  Iterable<String> bookmarkedKeys, {
+  Iterable<String> deletedKeys = const <String>{},
+}) =>
+    runs
+        .where(
+          (r) =>
+              r.isCompleted &&
+              !bookmarkedKeys.contains(r.key) &&
+              !deletedKeys.contains(r.key),
+        )
+        .map((r) => r.key)
+        .toList(growable: false);
+
 /// Serializes a run so a bookmark survives restarts (and still shows its
 /// details even if the run later drops out of the recent-runs list).
 Map<String, dynamic> workflowRunToBookmarkJson(WorkflowRunInfo run) => {
@@ -636,6 +655,15 @@ class _ConsolePageState extends State<ConsolePage> {
   // One stable GlobalKey per card, used to hit-test which card the finger
   // crossed while holding+dragging after a long-press.
   final Map<String, GlobalKey> _replyItemKeys = {};
+
+  // Bulk select/delete of WORKFLOW RUN cards shares the same selection mode
+  // as chat/tasks, but keeps its own keys and hit-test map. Runs removed this
+  // way are only hidden on this phone (never deleted from GitHub).
+  final Set<String> _selectedRunKeys = {};
+  final Map<String, GlobalKey> _runItemKeys = {};
+
+  // Bot chat replies start collapsed to a short preview (session only).
+  final Set<String> _expandedReplyKeys = {};
 
   // Auto-merge / build tracking, keyed by pull-request URL.
   final Set<String> _mergedPrs = {};
@@ -1912,6 +1940,10 @@ class _ConsolePageState extends State<ConsolePage> {
         _runs
           ..clear()
           ..addAll(merged.where((r) => !_deletedRunKeys.contains(r.key)));
+        // Drop selections and card keys for runs that no longer exist.
+        final aliveRunKeys = _runs.map((r) => r.key).toSet();
+        _selectedRunKeys.retainWhere(aliveRunKeys.contains);
+        _runItemKeys.removeWhere((key, _) => !aliveRunKeys.contains(key));
         for (final run in merged) {
           if (_bookmarkedRuns.containsKey(run.key)) {
             _bookmarkedRuns[run.key] = run;
@@ -2127,7 +2159,10 @@ class _ConsolePageState extends State<ConsolePage> {
       if (_bookmarkedRuns.containsKey(run.key)) {
         _bookmarkedRuns.remove(run.key);
       } else {
+        // A bookmarked run becomes non-selectable, so forget its selection.
         _bookmarkedRuns[run.key] = run;
+        _selectedRunKeys.remove(run.key);
+        _runItemKeys.remove(run.key);
       }
     });
     await _saveRunActions();
@@ -4248,16 +4283,26 @@ class _ConsolePageState extends State<ConsolePage> {
 
   /// Leaves bulk-selection mode and forgets every selected card.
   void _exitSelectionMode() {
-    if (!_selectionMode && _selectedReplyKeys.isEmpty) return;
+    if (!_selectionMode &&
+        _selectedReplyKeys.isEmpty &&
+        _selectedRunKeys.isEmpty) {
+      return;
+    }
     setState(() {
       _selectionMode = false;
       _selectedReplyKeys.clear();
+      _selectedRunKeys.clear();
     });
   }
 
   /// Bar shown in place of the normal list header while selecting: cancel,
-  /// live count, select-all (visible cards only) and delete (local hide only).
-  Widget _buildSelectionBar(List<_Reply> filtered) {
+  /// live count (chats/tasks + runs), select-all (visible cards only) and
+  /// delete (local hide only — never a GitHub deletion).
+  Widget _buildSelectionBar(
+    List<String> visibleReplyKeys,
+    List<String> visibleRunKeys,
+  ) {
+    final count = _selectedReplyKeys.length + _selectedRunKeys.length;
     return Container(
       margin: const EdgeInsets.only(bottom: 10),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
@@ -4276,24 +4321,21 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           const SizedBox(width: 2),
           Text(
-            '${_selectedReplyKeys.length} selected',
+            '$count selected',
             style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
           ),
           const Spacer(),
           TextButton(
             onPressed: () {
               setState(() {
-                _selectedReplyKeys.addAll(
-                  filtered.map((r) => replySelectionKey(r.id, r.url)),
-                );
+                _selectedReplyKeys.addAll(visibleReplyKeys);
+                _selectedRunKeys.addAll(visibleRunKeys);
               });
             },
             child: const Text('Select All'),
           ),
           FilledButton.icon(
-            onPressed: _selectedReplyKeys.isEmpty
-                ? null
-                : _deleteSelectedReplies,
+            onPressed: count == 0 ? null : _deleteSelected,
             icon: const Icon(Icons.delete_outline, size: 16),
             label: const Text('Delete'),
           ),
@@ -4302,20 +4344,110 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  /// Hides every selected activity locally after confirmation. Nothing on
-  /// GitHub is deleted or changed — same contract as [_deleteActivity].
-  Future<void> _deleteSelectedReplies() async {
-    final selected = _selectedReplyKeys.toList(growable: false);
-    if (selected.isEmpty) return;
+  /// Same filters as the reply list, shared with the selection bar so
+  /// Select All never picks cards that aren't on screen.
+  List<_Reply> _filteredReplies() => _replies.where((r) {
+    if (_statusFilter == 'chat') return r.isChat;
+    if (_statusFilter == 'task') return !r.isChat;
+    if (_statusFilter == 'failed') return r.isFailed;
+    return true;
+  }).toList();
+
+  /// Keys offered to the selection bar for the current filters. Runs use the
+  /// same 15-card cap as the list, and bookmarked/running/deleted runs are
+  /// never offered. Chats/tasks disappear from the bar under the Runs filter.
+  ({List<String> replyKeys, List<String> runKeys}) _selectionCandidates() {
+    final replyKeys = <String>[];
+    if (_statusFilter != 'runs') {
+      for (final r in _filteredReplies()) {
+        replyKeys.add(replySelectionKey(r.id, r.url));
+      }
+    }
+    final runKeys = <String>[];
+    if (_statusFilter == 'all' ||
+        _statusFilter == 'runs' ||
+        _statusFilter == 'failed') {
+      runKeys.addAll(
+        selectableRunKeys(
+          _visibleRuns().filtered.take(15),
+          _bookmarkedRuns.keys,
+        ),
+      );
+    }
+    return (replyKeys: replyKeys, runKeys: runKeys);
+  }
+
+  /// Visible runs for the current filters, computed once for both the list
+  /// and the selection bar so the two can never drift apart.
+  ({List<WorkflowRunInfo> bookmarked, List<WorkflowRunInfo> filtered})
+  _visibleRuns() {
+    final chatFilter = _runChatFilter;
+    String chatTitleFor(int? number) {
+      if (number == null) return '';
+      return _issueOptions
+          .firstWhere(
+            (o) => o.number == number,
+            orElse: () => (number: number, title: ''),
+          )
+          .title;
+    }
+
+    bool matchesFilters(WorkflowRunInfo r) => workflowRunMatchesFilter(
+      r,
+      chatNumber: chatFilter,
+      chatTitle: chatTitleFor(chatFilter),
+      consoleSlug: _slug,
+      statusFilter: _statusFilter,
+    );
+
+    final liveByKey = {for (final r in _runs) r.key: r};
+    final bookmarked =
+        _bookmarkedRuns.values
+            .map((s) => liveByKey[s.key] ?? s)
+            .where((r) => matchesFilters(r) && !_deletedRunKeys.contains(r.key))
+            .toList()
+          ..sort(
+            (a, b) => (b.createdAt ?? DateTime(2000)).compareTo(
+              a.createdAt ?? DateTime(2000),
+            ),
+          );
+    final filtered = _runs
+        .where((r) => !_bookmarkedRuns.containsKey(r.key))
+        .where((r) => !_deletedRunKeys.contains(r.key))
+        .where(matchesFilters)
+        .toList();
+    return (bookmarked: bookmarked, filtered: filtered);
+  }
+
+  /// Hides every selected chat/task and workflow run locally after
+  /// confirmation. Nothing on GitHub is deleted or changed — the trash
+  /// button on a single run is still the only permanent delete.
+  Future<void> _deleteSelected() async {
+    final selectedReplies = _selectedReplyKeys.toList(growable: false);
+    // Bookmarked runs stay protected even if a stale selection survived.
+    final selectedRuns = _selectedRunKeys
+        .where(
+          (k) =>
+              !_bookmarkedRuns.containsKey(k) && !_deletedRunKeys.contains(k),
+        )
+        .toList(growable: false);
+    final total = selectedReplies.length + selectedRuns.length;
+    if (total == 0) return;
+    final parts = <String>[
+      if (selectedReplies.isNotEmpty) '${selectedReplies.length} chats/tasks',
+      if (selectedRuns.isNotEmpty) '${selectedRuns.length} runs',
+    ];
     final ok = await showDialog<bool>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF0E1319),
-        title: Text('Delete ${selected.length} activities here?'),
-        content: const Text(
-          'This only hides them in this app on this phone.\n\n'
-          'The tasks, replies, pull requests and builds on GitHub are '
-          'NOT deleted or changed.',
+        title: Text('Remove $total here?'),
+        content: Text(
+          '${parts.join(' and ')} will only be hidden in this app on this '
+          'phone.\n\n'
+          'The tasks, replies, pull requests, builds and workflow runs on '
+          'GitHub are NOT deleted or changed. To permanently delete a single '
+          'run, use its trash button.',
           style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -4325,7 +4457,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           FilledButton(
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Delete here'),
+            child: const Text('Remove here'),
           ),
         ],
       ),
@@ -4333,11 +4465,15 @@ class _ConsolePageState extends State<ConsolePage> {
     if (ok != true || !mounted) return;
 
     final toRemove = _replies
-        .where((r) => selected.contains(replySelectionKey(r.id, r.url)))
+        .where((r) => selectedReplies.contains(replySelectionKey(r.id, r.url)))
         .toList(growable: false);
     for (final reply in toRemove) {
       if (reply.id != 0) _hiddenIds.add(reply.id);
     }
+    final runKeys = selectedRuns.toSet();
+    final removedRuns = _runs.where((r) => runKeys.contains(r.key)).toList();
+    _deletedRunKeys.addAll(runKeys);
+    await _saveRunActions();
     if (toRemove.isNotEmpty) {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setStringList(
@@ -4347,19 +4483,25 @@ class _ConsolePageState extends State<ConsolePage> {
     }
     if (!mounted) return;
     setState(() {
-      final removedKeys = toRemove
+      final removedReplyKeys = toRemove
           .map((r) => replySelectionKey(r.id, r.url))
           .toSet();
       _replies.removeWhere(
-        (r) => removedKeys.contains(replySelectionKey(r.id, r.url)),
+        (r) => removedReplyKeys.contains(replySelectionKey(r.id, r.url)),
       );
-      for (final key in removedKeys) {
+      _runs.removeWhere((r) => runKeys.contains(r.key));
+      for (final key in removedReplyKeys) {
         _replyItemKeys.remove(key);
+        _expandedReplyKeys.remove(key);
+      }
+      for (final key in runKeys) {
+        _runItemKeys.remove(key);
       }
       _selectedReplyKeys.clear();
+      _selectedRunKeys.clear();
       _selectionMode = false;
     });
-    _setStatus('Deleted ${toRemove.length} here.');
+    _setStatus('Removed ${toRemove.length + removedRuns.length} here.');
   }
 
   String _releaseDownloadUrl(String prUrl) {
@@ -4547,9 +4689,10 @@ class _ConsolePageState extends State<ConsolePage> {
           const SizedBox(height: 4),
           const Text(
             'Chats, tasks and workflow runs in one place — no GitHub visit '
-            'needed. Tap a run to see its steps here. The trash button on a '
-            'run deletes it from GitHub for good; bookmarked runs are '
-            'protected and cannot be deleted.',
+            'needed. Tap a run to see its steps here. Hold any run or chat/task '
+            'to select several, then Delete to remove them here only. The '
+            'trash button on one run deletes it from GitHub for good; '
+            'bookmarked runs are protected and cannot be deleted.',
             style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
           ),
           if (_lastSync != null) ...[
@@ -4583,12 +4726,25 @@ class _ConsolePageState extends State<ConsolePage> {
                     // A filter change leaves bulk-selection mode.
                     _selectionMode = false;
                     _selectedReplyKeys.clear();
+                    _selectedRunKeys.clear();
                   }),
                 ),
             ],
           ),
           const SizedBox(height: 10),
           _buildChatSwitcher(),
+          // One selection bar for the whole inbox, above both sections, so
+          // it also shows when only workflow runs are on screen.
+          if (_selectionMode)
+            Builder(
+              builder: (context) {
+                final candidates = _selectionCandidates();
+                return _buildSelectionBar(
+                  candidates.replyKeys,
+                  candidates.runKeys,
+                );
+              },
+            ),
           if (_statusFilter == 'all' ||
               _statusFilter == 'runs' ||
               _statusFilter == 'failed') ...[
@@ -4604,53 +4760,21 @@ class _ConsolePageState extends State<ConsolePage> {
             const SizedBox(height: 8),
             Builder(
               builder: (context) {
-                final chatFilter = _runChatFilter;
-                String chatTitleFor(int? number) {
-                  if (number == null) return '';
-                  return _issueOptions
-                      .firstWhere(
-                        (o) => o.number == number,
-                        orElse: () => (number: number, title: ''),
-                      )
-                      .title;
-                }
-
-                bool matchesFilters(WorkflowRunInfo r) =>
-                    workflowRunMatchesFilter(
-                      r,
-                      chatNumber: chatFilter,
-                      chatTitle: chatTitleFor(chatFilter),
-                      consoleSlug: _slug,
-                      statusFilter: _statusFilter,
-                    );
-
-                // Bookmarked runs pin to the top (live data wins over the
-                // saved snapshot) and are protected from deletion.
-                final liveByKey = {for (final r in _runs) r.key: r};
-                final visibleBookmarked =
-                    _bookmarkedRuns.values
-                        .map((s) => liveByKey[s.key] ?? s)
-                        .where(
-                          (r) =>
-                              matchesFilters(r) &&
-                              !_deletedRunKeys.contains(r.key),
-                        )
-                        .toList()
-                      ..sort(
-                        (a, b) => (b.createdAt ?? DateTime(2000)).compareTo(
-                          a.createdAt ?? DateTime(2000),
-                        ),
-                      );
-                final filteredRuns = _runs
-                    .where((r) => !_bookmarkedRuns.containsKey(r.key))
-                    .where(matchesFilters)
-                    .toList();
+                final visible = _visibleRuns();
+                final visibleBookmarked = visible.bookmarked;
+                final filteredRuns = visible.filtered;
+                // Only selectable runs get a hit-test key and can be picked
+                // up by a hold-and-drag range selection.
+                final orderedRunKeys = selectableRunKeys(
+                  filteredRuns.take(15),
+                  _bookmarkedRuns.keys,
+                );
                 if (filteredRuns.isEmpty && visibleBookmarked.isEmpty) {
                   return Card(
                     child: Padding(
                       padding: const EdgeInsets.all(16),
                       child: Text(
-                        chatFilter != null
+                        _runChatFilter != null
                             ? 'No runs for this chat yet. Tap All chats to see every chat.'
                             : 'No workflow runs loaded yet. Pull down to refresh.',
                         style: const TextStyle(
@@ -4679,7 +4803,8 @@ class _ConsolePageState extends State<ConsolePage> {
                         _buildRunCard(run, bookmarked: true),
                       const SizedBox(height: 6),
                     ],
-                    for (final run in filteredRuns.take(15)) _buildRunCard(run),
+                    for (final run in filteredRuns.take(15))
+                      _buildRunCard(run, orderedKeys: orderedRunKeys),
                   ],
                 );
               },
@@ -4712,23 +4837,14 @@ class _ConsolePageState extends State<ConsolePage> {
           else ...[
             Builder(
               builder: (context) {
-                final filtered = _replies.where((r) {
-                  if (_statusFilter == 'chat') return r.isChat;
-                  if (_statusFilter == 'task') return !r.isChat;
-                  if (_statusFilter == 'failed') return r.isFailed;
-                  return true;
-                }).toList();
+                final filtered = _filteredReplies();
                 final orderedKeys = filtered
                     .map((r) => replySelectionKey(r.id, r.url))
                     .toList(growable: false);
-                final bar = _selectionMode
-                    ? _buildSelectionBar(filtered)
-                    : null;
                 if (filtered.isEmpty) {
                   return Column(
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (bar != null) bar,
                       const Card(
                         child: Padding(
                           padding: EdgeInsets.all(16),
@@ -4748,7 +4864,6 @@ class _ConsolePageState extends State<ConsolePage> {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    if (bar != null) bar,
                     for (final reply in filtered)
                       _buildReply(reply, orderedKeys),
                   ],
@@ -4789,7 +4904,13 @@ class _ConsolePageState extends State<ConsolePage> {
             ChoiceChip(
               label: const Text('All chats'),
               selected: _runChatFilter == null,
-              onSelected: (_) => setState(() => _runChatFilter = null),
+              onSelected: (_) => setState(() {
+                _runChatFilter = null;
+                // Changing the chat filter leaves bulk-selection mode.
+                _selectionMode = false;
+                _selectedReplyKeys.clear();
+                _selectedRunKeys.clear();
+              }),
             ),
             for (final option in options)
               ChoiceChip(
@@ -4808,6 +4929,10 @@ class _ConsolePageState extends State<ConsolePage> {
                     _runChatFilter = _runChatFilter == option.number
                         ? null
                         : option.number;
+                    // Changing the chat filter leaves bulk-selection mode.
+                    _selectionMode = false;
+                    _selectedReplyKeys.clear();
+                    _selectedRunKeys.clear();
                   });
                   // Filtering never disturbs the reply thread, but tapping a
                   // different chat still switches it as before.
@@ -4823,88 +4948,179 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  Widget _buildRunCard(WorkflowRunInfo run, {bool bookmarked = false}) {
+  Widget _buildRunCard(
+    WorkflowRunInfo run, {
+    bool bookmarked = false,
+    List<String> orderedKeys = const <String>[],
+  }) {
     final color = _statusColor(run.status, run.conclusion);
     final title = run.title.isNotEmpty ? run.title : run.name;
-    return Container(
-      margin: const EdgeInsets.only(bottom: 10),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.055),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.28)),
-      ),
-      child: InkWell(
-        borderRadius: BorderRadius.circular(16),
-        onTap: () => _showRunDetail(run),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _statusIconWidget(run.status, run.conclusion, 20),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        height: 1.4,
+    final key = run.key;
+    // Bookmarked and running runs never enter selection; only completed,
+    // visible runs in [orderedKeys] get a card key and can be range-selected.
+    final canSelect = !bookmarked && orderedKeys.contains(key);
+    final selected = _selectionMode && _selectedRunKeys.contains(key);
+    final cardKey = canSelect
+        ? _runItemKeys.putIfAbsent(key, () => GlobalKey())
+        : null;
+
+    return GestureDetector(
+      // Normal mode leaves onTap null so the inner InkWell still opens run
+      // details. Selection mode taps toggle this card (AbsorbPointer below
+      // keeps the inner buttons inert).
+      onTap: _selectionMode && canSelect
+          ? () {
+              setState(() {
+                if (_selectedRunKeys.contains(key)) {
+                  _selectedRunKeys.remove(key);
+                } else {
+                  _selectedRunKeys.add(key);
+                }
+              });
+            }
+          : null,
+      onLongPressStart: canSelect
+          ? (_) {
+              HapticFeedback.selectionClick();
+              setState(() {
+                _selectionMode = true;
+                _selectedRunKeys.add(key);
+              });
+            }
+          : null,
+      onLongPressMoveUpdate: canSelect
+          ? (details) {
+              // `key` is the held card; hit-test the run card under the
+              // finger and union-select the contiguous range between them.
+              String? hit;
+              for (final otherKey in orderedKeys) {
+                final ctx = _runItemKeys[otherKey]?.currentContext;
+                if (ctx == null) continue;
+                final box = ctx.findRenderObject();
+                if (box is! RenderBox || !box.hasSize) continue;
+                final local = box.globalToLocal(details.globalPosition);
+                if (local.dx >= 0 &&
+                    local.dy >= 0 &&
+                    local.dx <= box.size.width &&
+                    local.dy <= box.size.height) {
+                  hit = otherKey;
+                  break;
+                }
+              }
+              if (hit == null || hit == key) return;
+              final range = selectionKeysBetween(orderedKeys, key, hit);
+              final added = range.where((k) => !_selectedRunKeys.contains(k));
+              if (added.isEmpty) return;
+              // Drag only union-selects; it never deselects a crossed card.
+              setState(() => _selectedRunKeys.addAll(added));
+            }
+          : null,
+      child: AbsorbPointer(
+        absorbing: _selectionMode,
+        child: Container(
+          key: cardKey,
+          margin: const EdgeInsets.only(bottom: 10),
+          decoration: BoxDecoration(
+            color: selected
+                ? _accent.withValues(alpha: 0.13)
+                : color.withValues(alpha: 0.055),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: selected ? _accent : color.withValues(alpha: 0.28),
+              width: selected ? 2 : 1,
+            ),
+          ),
+          child: InkWell(
+            borderRadius: BorderRadius.circular(16),
+            onTap: () => _showRunDetail(run),
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (_selectionMode && canSelect) ...[
+                    Icon(
+                      selected
+                          ? Icons.check_box
+                          : Icons.check_box_outline_blank,
+                      size: 20,
+                      color: selected ? _accent : _muted,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  _statusIconWidget(run.status, run.conclusion, 20),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 13.5,
+                            fontWeight: FontWeight.w700,
+                            height: 1.4,
+                          ),
+                        ),
+                        const SizedBox(height: 3),
+                        Text(
+                          '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : run.branch} · ${_ago(run.createdAt)}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: _muted,
+                            fontSize: 11.5,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          workflowStateLabel(run.status, run.conclusion),
+                          style: TextStyle(
+                            color: color,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (bookmarked)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 2),
+                      child: Icon(Icons.bookmark, color: _accent, size: 18),
+                    )
+                  else if (!_selectionMode) ...[
+                    IconButton(
+                      tooltip: 'Bookmark (protects from deletion)',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () => _toggleRunBookmark(run),
+                      icon: const Icon(
+                        Icons.bookmark_border,
+                        color: _muted,
+                        size: 19,
                       ),
                     ),
-                    const SizedBox(height: 3),
-                    Text(
-                      '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : run.branch} · ${_ago(run.createdAt)}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: _muted, fontSize: 11.5),
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      workflowStateLabel(run.status, run.conclusion),
-                      style: TextStyle(
-                        color: color,
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
+                    IconButton(
+                      tooltip: 'Delete run from GitHub',
+                      visualDensity: VisualDensity.compact,
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      onPressed: () => _deleteRun(run),
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        color: _red,
+                        size: 19,
                       ),
                     ),
                   ],
-                ),
+                  const Icon(Icons.chevron_right, color: _muted, size: 18),
+                ],
               ),
-              if (bookmarked)
-                const Padding(
-                  padding: EdgeInsets.only(top: 2),
-                  child: Icon(Icons.bookmark, color: _accent, size: 18),
-                )
-              else ...[
-                IconButton(
-                  tooltip: 'Bookmark (protects from deletion)',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  onPressed: () => _toggleRunBookmark(run),
-                  icon: const Icon(
-                    Icons.bookmark_border,
-                    color: _muted,
-                    size: 19,
-                  ),
-                ),
-                IconButton(
-                  tooltip: 'Delete run from GitHub',
-                  visualDensity: VisualDensity.compact,
-                  padding: EdgeInsets.zero,
-                  constraints: const BoxConstraints(),
-                  onPressed: () => _deleteRun(run),
-                  icon: const Icon(Icons.delete_outline, color: _red, size: 19),
-                ),
-              ],
-              const Icon(Icons.chevron_right, color: _muted, size: 18),
-            ],
+            ),
           ),
         ),
       ),
@@ -5040,6 +5256,12 @@ class _ConsolePageState extends State<ConsolePage> {
     }
 
     final clean = _cleanBody(reply.body);
+    final key = replySelectionKey(reply.id, reply.url);
+    // Bot chat replies start collapsed to a short preview. Long text can be
+    // expanded with a Show more/less label inside the card, so the action
+    // buttons below (Send as Task, Run details, Merge PR) stay untouched.
+    final previewable = !reply.isMine && reply.isChat && clean.length > 160;
+    final expanded = !previewable || _expandedReplyKeys.contains(key);
     final pr = reply.prUrl;
     final merged = pr != null && _mergedPrs.contains(pr);
     final merging = pr != null && _mergingPrs.contains(pr);
@@ -5052,7 +5274,6 @@ class _ConsolePageState extends State<ConsolePage> {
       if (reply.apkUrl != null && !merged) ('Download build', reply.apkUrl!),
     ];
 
-    final key = replySelectionKey(reply.id, reply.url);
     final selected = _selectionMode && _selectedReplyKeys.contains(key);
     final cardKey = _replyItemKeys.putIfAbsent(key, () => GlobalKey());
 
@@ -5166,12 +5387,41 @@ class _ConsolePageState extends State<ConsolePage> {
               ),
               if (clean.isNotEmpty) ...[
                 const SizedBox(height: 6),
-                Text(
-                  clean,
-                  style: const TextStyle(
-                    fontSize: 13,
-                    height: 1.55,
-                    color: Color(0xFFC9D1D9),
+                GestureDetector(
+                  onTap: previewable && !_selectionMode
+                      ? () {
+                          setState(() {
+                            if (!_expandedReplyKeys.add(key)) {
+                              _expandedReplyKeys.remove(key);
+                            }
+                          });
+                        }
+                      : null,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        clean,
+                        maxLines: expanded ? null : 3,
+                        overflow: expanded ? null : TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          height: 1.55,
+                          color: Color(0xFFC9D1D9),
+                        ),
+                      ),
+                      if (previewable) ...[
+                        const SizedBox(height: 2),
+                        Text(
+                          expanded ? 'Show less' : 'Show more',
+                          style: const TextStyle(
+                            color: _accent,
+                            fontSize: 12,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ],
+                    ],
                   ),
                 ),
               ],
