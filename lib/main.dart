@@ -223,6 +223,27 @@ class WorkflowRunInfo {
 /// Stable identity of a workflow run across repos.
 String workflowRunKey(String repoSlug, int id) => '$repoSlug#$id';
 
+/// Stable identity of a chat/task activity card for local bulk selection.
+/// Mirrors the id/url identity used when hiding a single activity.
+String replySelectionKey(int id, String url) =>
+    id != 0 ? 'id:$id' : 'url:$url';
+
+/// Inclusive slice of [ordered] between keys [a] and [b] (either direction).
+/// Returns an empty list if either key is not present. Used by hold-and-drag
+/// selection across the visible activity cards.
+List<String> selectionKeysBetween(
+  List<String> ordered,
+  String a,
+  String b,
+) {
+  final start = ordered.indexOf(a);
+  final end = ordered.indexOf(b);
+  if (start < 0 || end < 0) return const <String>[];
+  final from = start < end ? start : end;
+  final to = start < end ? end : start;
+  return ordered.sublist(from, to + 1);
+}
+
 /// Serializes a run so a bookmark survives restarts (and still shows its
 /// details even if the run later drops out of the recent-runs list).
 Map<String, dynamic> workflowRunToBookmarkJson(WorkflowRunInfo run) => {
@@ -612,6 +633,13 @@ class _ConsolePageState extends State<ConsolePage> {
 
   // History deletion is local-only: hidden IDs never show again on this phone.
   final Set<int> _hiddenIds = {};
+
+  // Bulk select/delete of CHAT/TASKS activity cards (local hide only).
+  bool _selectionMode = false;
+  final Set<String> _selectedReplyKeys = {};
+  // One stable GlobalKey per card, used to hit-test which card the finger
+  // crossed while holding+dragging after a long-press.
+  final Map<String, GlobalKey> _replyItemKeys = {};
 
   // Auto-merge / build tracking, keyed by pull-request URL.
   final Set<String> _mergedPrs = {};
@@ -1772,6 +1800,12 @@ class _ConsolePageState extends State<ConsolePage> {
         _replies
           ..clear()
           ..addAll(parsed.take(30));
+        // Drop selections and card keys for replies that no longer exist.
+        final aliveKeys = _replies
+            .map((r) => replySelectionKey(r.id, r.url))
+            .toSet();
+        _selectedReplyKeys.retainWhere(aliveKeys.contains);
+        _replyItemKeys.removeWhere((key, _) => !aliveKeys.contains(key));
         _lastSync = DateTime.now();
       });
 
@@ -4162,6 +4196,122 @@ class _ConsolePageState extends State<ConsolePage> {
     setState(_replies.clear);
   }
 
+  /// Leaves bulk-selection mode and forgets every selected card.
+  void _exitSelectionMode() {
+    if (!_selectionMode && _selectedReplyKeys.isEmpty) return;
+    setState(() {
+      _selectionMode = false;
+      _selectedReplyKeys.clear();
+    });
+  }
+
+  /// Bar shown in place of the normal list header while selecting: cancel,
+  /// live count, select-all (visible cards only) and delete (local hide only).
+  Widget _buildSelectionBar(List<_Reply> filtered) {
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      decoration: BoxDecoration(
+        color: _card,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: _accent.withValues(alpha: 0.55)),
+      ),
+      child: Row(
+        children: [
+          IconButton(
+            tooltip: 'Cancel selection',
+            visualDensity: VisualDensity.compact,
+            onPressed: _exitSelectionMode,
+            icon: const Icon(Icons.close, size: 19),
+          ),
+          const SizedBox(width: 2),
+          Text(
+            '${_selectedReplyKeys.length} selected',
+            style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700),
+          ),
+          const Spacer(),
+          TextButton(
+            onPressed: () {
+              setState(() {
+                _selectedReplyKeys.addAll(
+                  filtered.map((r) => replySelectionKey(r.id, r.url)),
+                );
+              });
+            },
+            child: const Text('Select All'),
+          ),
+          FilledButton.icon(
+            onPressed: _selectedReplyKeys.isEmpty
+                ? null
+                : _deleteSelectedReplies,
+            icon: const Icon(Icons.delete_outline, size: 16),
+            label: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Hides every selected activity locally after confirmation. Nothing on
+  /// GitHub is deleted or changed — same contract as [_deleteActivity].
+  Future<void> _deleteSelectedReplies() async {
+    final selected = _selectedReplyKeys.toList(growable: false);
+    if (selected.isEmpty) return;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        backgroundColor: const Color(0xFF0E1319),
+        title: Text('Delete ${selected.length} activities here?'),
+        content: const Text(
+          'This only hides them in this app on this phone.\n\n'
+          'The tasks, replies, pull requests and builds on GitHub are '
+          'NOT deleted or changed.',
+          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: const Text('Delete here'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+
+    final toRemove = _replies
+        .where((r) => selected.contains(replySelectionKey(r.id, r.url)))
+        .toList(growable: false);
+    for (final reply in toRemove) {
+      if (reply.id != 0) _hiddenIds.add(reply.id);
+    }
+    if (toRemove.isNotEmpty) {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setStringList(
+        'hidden_comment_ids',
+        _hiddenIds.map((e) => e.toString()).toList(),
+      );
+    }
+    if (!mounted) return;
+    setState(() {
+      final removedKeys = toRemove
+          .map((r) => replySelectionKey(r.id, r.url))
+          .toSet();
+      _replies.removeWhere(
+        (r) => removedKeys.contains(replySelectionKey(r.id, r.url)),
+      );
+      for (final key in removedKeys) {
+        _replyItemKeys.remove(key);
+      }
+      _selectedReplyKeys.clear();
+      _selectionMode = false;
+    });
+    _setStatus('Deleted ${toRemove.length} here.');
+  }
+
   String _releaseDownloadUrl(String prUrl) {
     final match = RegExp(r'https://github\.com/([^/]+)/([^/]+)/pull/\d+')
         .firstMatch(prUrl);
@@ -4336,7 +4486,7 @@ class _ConsolePageState extends State<ConsolePage> {
                 onPressed: () => _refreshInbox(manual: true),
                 icon: const Icon(Icons.refresh, size: 20),
               ),
-              if (_replies.isNotEmpty)
+              if (_replies.isNotEmpty && !_selectionMode)
                 TextButton.icon(
                   onPressed: _clearAllActivity,
                   icon: const Icon(Icons.delete_outline, size: 17),
@@ -4380,6 +4530,9 @@ class _ConsolePageState extends State<ConsolePage> {
                     _statusFilter = entry.$1;
                     // "All" resets every filter, including the chat chip.
                     if (entry.$1 == 'all') _runChatFilter = null;
+                    // A filter change leaves bulk-selection mode.
+                    _selectionMode = false;
+                    _selectedReplyKeys.clear();
                   }),
                 ),
             ],
@@ -4514,23 +4667,38 @@ class _ConsolePageState extends State<ConsolePage> {
                   if (_statusFilter == 'failed') return r.isFailed;
                   return true;
                 }).toList();
+                final orderedKeys = filtered
+                    .map((r) => replySelectionKey(r.id, r.url))
+                    .toList(growable: false);
+                final bar = _selectionMode ? _buildSelectionBar(filtered) : null;
                 if (filtered.isEmpty) {
-                  return const Card(
-                    child: Padding(
-                      padding: EdgeInsets.all(16),
-                      child: Text(
-                        'Nothing here for this filter. Tap "All" to see everything.',
-                        style: TextStyle(
-                          color: _muted,
-                          fontSize: 13,
-                          height: 1.5,
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (bar != null) bar,
+                      const Card(
+                        child: Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Text(
+                            'Nothing here for this filter. Tap "All" to see everything.',
+                            style: TextStyle(
+                              color: _muted,
+                              fontSize: 13,
+                              height: 1.5,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   );
                 }
                 return Column(
-                  children: [for (final reply in filtered) _buildReply(reply)],
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (bar != null) bar,
+                    for (final reply in filtered)
+                      _buildReply(reply, orderedKeys),
+                  ],
                 );
               },
             ),
@@ -4781,7 +4949,7 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  Widget _buildReply(_Reply reply) {
+  Widget _buildReply(_Reply reply, List<String> orderedKeys) {
     final Color color;
     final String label;
     final IconData icon;
@@ -4824,43 +4992,118 @@ class _ConsolePageState extends State<ConsolePage> {
       if (reply.apkUrl != null && !merged) ('Download build', reply.apkUrl!),
     ];
 
-    return Container(
-      width: double.infinity,
-      margin: const EdgeInsets.only(bottom: 12),
-      padding: const EdgeInsets.all(14),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.055),
-        borderRadius: BorderRadius.circular(16),
-        border: Border.all(color: color.withValues(alpha: 0.28)),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              Icon(icon, size: 17, color: color),
-              const SizedBox(width: 6),
-              Text(
-                label,
-                style: TextStyle(
-                  color: color,
-                  fontSize: 13,
-                  fontWeight: FontWeight.w700,
-                ),
-              ),
-              const Spacer(),
-              Text(
-                _ago(reply.created),
-                style: const TextStyle(color: _muted, fontSize: 11),
-              ),
-              IconButton(
-                tooltip: 'Delete activity',
-                visualDensity: VisualDensity.compact,
-                onPressed: () => _deleteActivity(reply),
-                icon: const Icon(Icons.delete_outline, size: 18, color: _muted),
-              ),
-            ],
+    final key = replySelectionKey(reply.id, reply.url);
+    final selected = _selectionMode && _selectedReplyKeys.contains(key);
+    final cardKey = _replyItemKeys.putIfAbsent(key, () => GlobalKey());
+
+    return GestureDetector(
+      // In normal mode onTap is null: inner buttons keep their taps. In
+      // selection mode a tap toggles this card (including deselect).
+      onTap: _selectionMode
+          ? () {
+              setState(() {
+                if (_selectedReplyKeys.contains(key)) {
+                  _selectedReplyKeys.remove(key);
+                } else {
+                  _selectedReplyKeys.add(key);
+                }
+              });
+            }
+          : null,
+      onLongPressStart: (_) {
+        HapticFeedback.selectionClick();
+        setState(() {
+          _selectionMode = true;
+          _selectedReplyKeys.add(key);
+        });
+      },
+      onLongPressMoveUpdate: (details) {
+        // The long-press recognizer keeps firing on the first-held card, so
+        // `key` is the anchor; hit-test the card currently under the finger.
+        String? hit;
+        for (final otherKey in orderedKeys) {
+          final ctx = _replyItemKeys[otherKey]?.currentContext;
+          if (ctx == null) continue;
+          final box = ctx.findRenderObject();
+          if (box is! RenderBox || !box.hasSize) continue;
+          final local = box.globalToLocal(details.globalPosition);
+          if (local.dx >= 0 &&
+              local.dy >= 0 &&
+              local.dx <= box.size.width &&
+              local.dy <= box.size.height) {
+            hit = otherKey;
+            break;
+          }
+        }
+        if (hit == null || hit == key) return;
+        final range = selectionKeysBetween(orderedKeys, key, hit);
+        final added = range.where((k) => !_selectedReplyKeys.contains(k));
+        if (added.isEmpty) return;
+        // Drag only ever union-selects; it never deselects a crossed card.
+        setState(() => _selectedReplyKeys.addAll(added));
+      },
+      child: AbsorbPointer(
+        // Selection mode makes every inner button inert, so selection taps
+        // can't accidentally merge a PR, open a link or delete a single card.
+        absorbing: _selectionMode,
+        child: Container(
+          key: cardKey,
+          width: double.infinity,
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(14),
+          decoration: BoxDecoration(
+            color: selected
+                ? _accent.withValues(alpha: 0.13)
+                : color.withValues(alpha: 0.055),
+            borderRadius: BorderRadius.circular(16),
+            border: Border.all(
+              color: selected ? _accent : color.withValues(alpha: 0.28),
+              width: selected ? 2 : 1,
+            ),
           ),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (_selectionMode) ...[
+                    Icon(
+                      selected
+                          ? Icons.check_box
+                          : Icons.check_box_outline_blank,
+                      size: 20,
+                      color: selected ? _accent : _muted,
+                    ),
+                    const SizedBox(width: 6),
+                  ],
+                  Icon(icon, size: 17, color: color),
+                  const SizedBox(width: 6),
+                  Text(
+                    label,
+                    style: TextStyle(
+                      color: color,
+                      fontSize: 13,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  const Spacer(),
+                  Text(
+                    _ago(reply.created),
+                    style: const TextStyle(color: _muted, fontSize: 11),
+                  ),
+                  if (!_selectionMode)
+                    IconButton(
+                      tooltip: 'Delete activity',
+                      visualDensity: VisualDensity.compact,
+                      onPressed: () => _deleteActivity(reply),
+                      icon: const Icon(
+                        Icons.delete_outline,
+                        size: 18,
+                        color: _muted,
+                      ),
+                    ),
+                ],
+              ),
           if (clean.isNotEmpty) ...[
             const SizedBox(height: 6),
             Text(
@@ -5022,6 +5265,8 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
           ],
         ],
+      ),
+    ),
       ),
     );
   }
