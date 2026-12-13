@@ -16,6 +16,7 @@ import 'package:pinenacl/api.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'app_log.dart';
 import 'github_device_flow.dart';
 import 'workflow_templates.dart';
 
@@ -64,8 +65,21 @@ Widget _githubMarkImage({double size = 24}) {
   );
 }
 
-void main() {
-  runApp(const OcConsoleApp());
+Future<void> main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await AppLog.init().timeout(const Duration(seconds: 3), onTimeout: () {});
+  FlutterError.onError = (details) {
+    AppLog.logError('FLUTTER', details.exception, details.stack);
+    FlutterError.presentError(details);
+  };
+  WidgetsBinding.instance.platformDispatcher.onError = (error, stack) {
+    AppLog.logError('PLATFORM', error, stack);
+    return true;
+  };
+  runZonedGuarded(() => runApp(const OcConsoleApp()), (error, stack) {
+    AppLog.logError('UNCAUGHT', error, stack);
+    debugPrint('Uncaught error: $error');
+  });
 }
 
 class OcConsoleApp extends StatelessWidget {
@@ -1506,8 +1520,13 @@ class _ConsolePageState extends State<ConsolePage> {
           .get(Uri.parse(_updateCheckUrl))
           .timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) {
+        AppLog.add('checkForUpdate failed: HTTP ${res.statusCode}');
         if (manual) {
           _setStatus(
+            'Could not check for updates (${res.statusCode}).',
+            error: true,
+          );
+          _showMessage(
             'Could not check for updates (${res.statusCode}).',
             error: true,
           );
@@ -1526,13 +1545,19 @@ class _ConsolePageState extends State<ConsolePage> {
             _updateDismissed = false;
           });
         }
-        if (manual) _setStatus('Update available.');
+        if (manual) {
+          _setStatus('Update available.');
+          _showMessage('Update available — tap Update now to install it here.');
+        }
       } else if (manual) {
         _setStatus('You are up to date.');
+        _showMessage('You are up to date (versionCode $currentCode).');
       }
-    } catch (e) {
+    } catch (e, stack) {
+      AppLog.logError('checkForUpdate', e, stack);
       if (manual) {
         _setStatus('Could not check for updates: $e', error: true);
+        _showMessage('Could not check for updates: $e', error: true);
       }
     } finally {
       if (mounted) setState(() => _checkingUpdate = false);
@@ -1586,6 +1611,7 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
 
+      _showMessage('Downloaded. Opening installer…');
       final ok = await _installerChannel.invokeMethod<bool>('installApk', {
         'path': file.path,
       });
@@ -1593,10 +1619,13 @@ class _ConsolePageState extends State<ConsolePage> {
         throw Exception('could not open the installer');
       }
       _setStatus('Installer opened. Tap Install to finish updating.');
-    } catch (e) {
+      _showMessage('Installer opened — tap Install to finish updating.');
+    } catch (e, stack) {
+      AppLog.logError('updateDownload', e, stack);
       if (mounted) {
         setState(() => _updateError = 'Update failed: $e');
       }
+      _showMessage('Update failed: $e', error: true);
     } finally {
       client?.close();
       if (mounted) setState(() => _downloadingUpdate = false);
@@ -1686,6 +1715,20 @@ class _ConsolePageState extends State<ConsolePage> {
       _status = message;
       _statusIsError = error;
     });
+  }
+
+  /// A floating message that is visible no matter which tab is showing
+  /// (the status text itself only renders on some tabs).
+  void _showMessage(String message, {bool error = false}) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        content: Text(message),
+        backgroundColor: error ? _red : null,
+        behavior: SnackBarBehavior.floating,
+        duration: const Duration(seconds: 4),
+      ),
+    );
   }
 
   /// Switching context must not carry a red error from another tab/mode into
@@ -2414,8 +2457,9 @@ class _ConsolePageState extends State<ConsolePage> {
           }
         }
       });
-    } catch (_) {
+    } catch (e) {
       // Best-effort: the chat/task list above still works without runs.
+      AppLog.add('refreshRuns failed: $e');
     } finally {
       _refreshingRuns = false;
     }
@@ -3189,6 +3233,8 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
                 const SizedBox(height: 14),
                 _buildConnection(),
+                const SizedBox(height: 14),
+                _buildAppLogCard(),
               ],
             ),
             _buildMenuTab(),
@@ -3869,6 +3915,96 @@ class _ConsolePageState extends State<ConsolePage> {
     shape: const StadiumBorder(),
     textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
   );
+
+  /// In-app log viewer (Profile, under the GitHub connection): shows the
+  /// errors captured by AppLog so crashes/failures can be copied and sent
+  /// to the agent instead of being lost.
+  Widget _buildAppLogCard() {
+    final dump = AppLog.dump();
+    return Card(
+      color: const Color(0xFF090B0E),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.article_outlined, size: 18, color: _accent),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'App log',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Errors saved on this phone. If the app crashes or acts '
+              'weird, tap Copy and send this to the agent.',
+              style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            Container(
+              constraints: const BoxConstraints(maxHeight: 240),
+              padding: const EdgeInsets.all(10),
+              decoration: BoxDecoration(
+                color: _field,
+                borderRadius: BorderRadius.circular(12),
+                border: Border.all(color: _border),
+              ),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  dump.isEmpty ? 'No errors logged yet.' : dump,
+                  style: const TextStyle(
+                    color: _muted,
+                    fontSize: 11,
+                    height: 1.45,
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: FilledButton.icon(
+                    onPressed: dump.isEmpty
+                        ? null
+                        : () async {
+                            await Clipboard.setData(ClipboardData(text: dump));
+                            _showMessage('Log copied.');
+                          },
+                    style: _greenPillStyle(),
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('Copy log'),
+                  ),
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: dump.isEmpty
+                        ? null
+                        : () async {
+                            await AppLog.clear();
+                            if (mounted) setState(() {});
+                            _showMessage('Log cleared.');
+                          },
+                    style: _outlinePillStyle(),
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: const Text('Clear'),
+                  ),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   Widget _buildConnection() {
     final connected = _connected;
@@ -4589,6 +4725,7 @@ class _ConsolePageState extends State<ConsolePage> {
         ),
         const SizedBox(height: 14),
         _buildUpdateBanner(),
+        if (_status != null) ...[const SizedBox(height: 12), _buildStatus()],
         Card(
           child: Padding(
             padding: const EdgeInsets.all(16),
