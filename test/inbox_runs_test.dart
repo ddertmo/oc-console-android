@@ -8,6 +8,19 @@ WorkflowRunInfo _run(String repoSlug) => WorkflowRunInfo(
   title: 'Build',
 );
 
+WorkflowRunInfo _runWithStatus(
+  String repoSlug, {
+  required String status,
+  String? conclusion,
+}) => WorkflowRunInfo(
+  id: 1,
+  repoSlug: repoSlug,
+  name: 'Build',
+  title: 'Build',
+  status: status,
+  conclusion: conclusion,
+);
+
 void main() {
   group('parseWorkflowRun', () {
     test('parses a failed run (the red inbox rows)', () {
@@ -225,19 +238,50 @@ void main() {
       );
     });
 
-    test('unknown repos and chats match nothing', () {
+    test('a renamed #1 still matches console only', () {
+      // A title mentioning "android" must not send chip #1 to the Android
+      // repo — that was the source of runs from other chats mixing in.
+      final run = _run(console);
+      expect(
+        workflowRunMatchesChat(
+          run,
+          1,
+          'OpenCode Console Android migration',
+          console,
+        ),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(_run(android), 1, 'OpenCode Console', console),
+        isFalse,
+      );
+    });
+
+    test('chats outside 1/2/3 fall back to a title keyword', () {
+      expect(
+        workflowRunMatchesChat(_run(sonora), 7, 'Sonora chat', console),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(_run(android), 7, 'OC Console Android', console),
+        isTrue,
+      );
+      expect(
+        workflowRunMatchesChat(_run(console), 7, 'My console', console),
+        isTrue,
+      );
+    });
+
+    test('unrelated repos and chats with no keyword match nothing', () {
       final other = _run('someone/else');
       for (final number in [1, 2, 3]) {
         expect(workflowRunMatchesChat(other, number, '', console), isFalse);
       }
       expect(
-        workflowRunMatchesChat(_run(console), 4, 'Console', console),
+        workflowRunMatchesChat(_run(console), 4, 'Unnamed chat', console),
         isFalse,
       );
-      expect(
-        workflowRunMatchesChat(_run(sonora), 0, 'Sonora chat', console),
-        isFalse,
-      );
+      expect(workflowRunMatchesChat(_run(sonora), 0, '', console), isFalse);
     });
 
     test('uses the passed-in console slug, not a hardcoded one', () {
@@ -254,6 +298,56 @@ void main() {
         workflowRunMatchesChat(_run(console), 1, 'Console', 'acme/my-console'),
         isFalse,
       );
+    });
+  });
+
+  group('workflowRunMatchesFilter', () {
+    const console = 'ddertmo/opencode-console';
+    const sonora = 'ddertmo/sonora';
+
+    WorkflowRunInfo run(String slug, {bool failed = false}) => _runWithStatus(
+      slug,
+      status: 'completed',
+      conclusion: failed ? 'failure' : 'success',
+    );
+
+    test('chat + Failed excludes other chats and successful runs', () {
+      bool matches(WorkflowRunInfo r) => workflowRunMatchesFilter(
+        r,
+        chatNumber: 1,
+        chatTitle: 'Console',
+        consoleSlug: console,
+        statusFilter: 'failed',
+      );
+      expect(matches(run(console, failed: true)), isTrue);
+      expect(matches(run(console)), isFalse);
+      expect(matches(run(sonora, failed: true)), isFalse);
+    });
+
+    test('All chats + Failed keeps failures from every repo', () {
+      bool matches(WorkflowRunInfo r) => workflowRunMatchesFilter(
+        r,
+        chatNumber: null,
+        chatTitle: '',
+        consoleSlug: console,
+        statusFilter: 'failed',
+      );
+      expect(matches(run(sonora, failed: true)), isTrue);
+      expect(matches(run(console, failed: true)), isTrue);
+      expect(matches(run(sonora)), isFalse);
+    });
+
+    test('a non-failed status keeps every run of the selected chat', () {
+      bool matches(WorkflowRunInfo r) => workflowRunMatchesFilter(
+        r,
+        chatNumber: 2,
+        chatTitle: 'Sonora chat',
+        consoleSlug: console,
+        statusFilter: 'all',
+      );
+      expect(matches(run(sonora)), isTrue);
+      expect(matches(run(sonora, failed: true)), isTrue);
+      expect(matches(run(console)), isFalse);
     });
   });
 }

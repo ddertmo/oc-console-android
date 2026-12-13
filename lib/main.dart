@@ -292,41 +292,61 @@ WorkflowRunInfo? parseWorkflowRun(dynamic item, String repoSlug) {
   );
 }
 
+/// Repo slug mapped to an Inbox CHATS chip number (null = no fixed mapping).
+///
+/// The Actions API payload has no chat/issue link, so runs are attributed by
+/// the repo they were fetched from. This is the single source of truth used
+/// by both [workflowRunMatchesChat] and `_refreshRuns` — keeping one mapping
+/// avoids the two drifting apart and reintroducing mixed runs.
+String? chatRepoSlug(int number, String consoleSlug) => switch (number) {
+  1 => consoleSlug,
+  2 => 'ddertmo/sonora',
+  3 => 'ddertmo/oc-console-android',
+  _ => null,
+};
+
+/// Repo slug inferred from chat-title keywords, for chats outside 1/2/3.
+/// "android" is checked before the generic "console".
+String? chatRepoSlugFromTitle(String title, String consoleSlug) {
+  final lower = title.toLowerCase();
+  if (lower.contains('android')) return 'ddertmo/oc-console-android';
+  if (lower.contains('sonora')) return 'ddertmo/sonora';
+  if (lower.contains('console')) return consoleSlug;
+  return null;
+}
+
 /// Whether a workflow run belongs to an Inbox CHATS chip.
 ///
-/// The Actions API payload has no chat/issue link, so attribution is by repo
-/// slug. Chat numbers are the primary mapping (1 = console, 2 = Sonora,
-/// 3 = OC Console Android); the chat title only refines it, with "android"
-/// checked before the generic "console". Unknown chats/repos match nothing.
+/// Numbers 1/2/3 are primary: a renamed chat must not silently jump to a
+/// different repo just because its title happens to mention "android" or
+/// "sonora". Other chat numbers fall back to a title keyword.
 bool workflowRunMatchesChat(
   WorkflowRunInfo run,
   int chatNumber,
   String chatTitle,
   String consoleSlug,
 ) {
-  switch (chatNumber) {
-    case 1:
-    case 2:
-    case 3:
-      break;
-    default:
-      return false;
-  }
-  final byNumber = switch (chatNumber) {
-    1 => consoleSlug,
-    2 => 'ddertmo/sonora',
-    _ => 'ddertmo/oc-console-android',
-  };
-  final title = chatTitle.toLowerCase();
-  var slug = byNumber;
-  if (title.contains('android')) {
-    slug = 'ddertmo/oc-console-android';
-  } else if (title.contains('sonora')) {
-    slug = 'ddertmo/sonora';
-  } else if (title.contains('console')) {
-    slug = consoleSlug;
-  }
+  final slug = chatRepoSlug(chatNumber, consoleSlug) ??
+      chatRepoSlugFromTitle(chatTitle, consoleSlug);
+  if (slug == null) return false;
   return run.repoSlug.toLowerCase() == slug.toLowerCase();
+}
+
+/// Pure run filter combining the CHATS chip and the top status filter.
+/// Unit-testable without widget/pump scaffolding.
+bool workflowRunMatchesFilter(
+  WorkflowRunInfo run, {
+  required int? chatNumber,
+  required String chatTitle,
+  required String consoleSlug,
+  required String statusFilter,
+}) {
+  if (chatNumber != null &&
+      !workflowRunMatchesChat(run, chatNumber, chatTitle, consoleSlug)) {
+    return false;
+  }
+  if (statusFilter == 'failed') return run.isFailure;
+  return true;
 }
 
 /// `https://github.com/owner/repo/actions/runs/123` -> (slug, 123).
@@ -1810,9 +1830,10 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   /// Loads recent runs for the Inbox: all workflows in the console repo
-  /// (OC Chat / OpenCode Console) plus all-workflow runs from every known
-  /// build repo, so each CHATS chip can filter its own runs. Best-effort:
-  /// a failed/empty repo is simply skipped and the rest still show.
+  /// (OC Chat / OpenCode Console) plus all-workflow runs from the repos mapped
+  /// to each CHATS chip, so every chip has runs even when another one is
+  /// selected. The currently selected build repo is included too, in case it
+  /// is outside those chips. Best-effort: a failed/empty repo is skipped.
   Future<void> _refreshRuns() async {
     if (_refreshingRuns || !_connected) return;
     _refreshingRuns = true;
@@ -1827,10 +1848,15 @@ class _ConsolePageState extends State<ConsolePage> {
       for (final run in consoleRuns) {
         byKey['${run.repoSlug}#${run.id}'] = run;
       }
-      // The console repo is already loaded above. Fetch the same all-workflow
-      // URL shape for every other known build repo (not just the currently
-      // selected one) so #2/#3 runs are present even when #1 is selected.
-      final otherRepos = <String>{_buildSlug, ..._repoOptions}..remove(_slug);
+      // Only fetch the few repos a chip can actually filter to (plus the
+      // selected build repo). Iterating all of _repoOptions (up to 100 repos)
+      // is slow, rate-limit-prone, and delays _runs until every one returns.
+      final chatRepos = [
+        chatRepoSlug(1, _slug),
+        chatRepoSlug(2, _slug),
+        chatRepoSlug(3, _slug),
+      ].whereType<String>();
+      final otherRepos = <String>{_buildSlug, ...chatRepos}..remove(_slug);
       for (final slug in otherRepos) {
         if (slug.isEmpty) continue;
         final runs = await _fetchRunsFrom(
@@ -4376,25 +4402,23 @@ class _ConsolePageState extends State<ConsolePage> {
             Builder(
               builder: (context) {
                 final chatFilter = _runChatFilter;
-                String chatTitleFor(int number) => _issueOptions
-                    .firstWhere(
-                      (o) => o.number == number,
-                      orElse: () => (number: number, title: ''),
-                    )
-                    .title;
-                bool matchesFilters(WorkflowRunInfo r) {
-                  if (chatFilter != null &&
-                      !workflowRunMatchesChat(
-                        r,
-                        chatFilter,
-                        chatTitleFor(chatFilter),
-                        _slug,
-                      )) {
-                    return false;
-                  }
-                  if (_statusFilter == 'failed') return r.isFailure;
-                  return true;
+                String chatTitleFor(int? number) {
+                  if (number == null) return '';
+                  return _issueOptions
+                      .firstWhere(
+                        (o) => o.number == number,
+                        orElse: () => (number: number, title: ''),
+                      )
+                      .title;
                 }
+                bool matchesFilters(WorkflowRunInfo r) =>
+                    workflowRunMatchesFilter(
+                  r,
+                  chatNumber: chatFilter,
+                  chatTitle: chatTitleFor(chatFilter),
+                  consoleSlug: _slug,
+                  statusFilter: _statusFilter,
+                );
 
                 // Bookmarked runs pin to the top (live data wins over the
                 // saved snapshot) and are protected from deletion.
@@ -4423,7 +4447,7 @@ class _ConsolePageState extends State<ConsolePage> {
                       padding: const EdgeInsets.all(16),
                       child: Text(
                         chatFilter != null
-                            ? 'No runs for this chat yet. Tap All to see every chat.'
+                            ? 'No runs for this chat yet. Tap All chats to see every chat.'
                             : 'No workflow runs loaded yet. Pull down to refresh.',
                         style: const TextStyle(
                           color: _muted,
