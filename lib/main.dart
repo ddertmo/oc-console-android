@@ -37,10 +37,12 @@ const _orange = Color(0xFFFB923C);
 const _githubClientId = String.fromEnvironment('GITHUB_CLIENT_ID');
 
 /// One-tap token creation: GitHub's classic token page with the token
-/// name ("OC Console") and the `repo` scope already filled in.
+/// name ("OC Console") and the `repo` + `workflow` scopes already filled
+/// in. `workflow` is required or GitHub rejects bot pushes that create or
+/// update `.github/workflows/*` files (e.g. a repo's build-apk.yml).
 /// The user only taps "Generate token" and copies the result.
 const _makeTokenUrl =
-    'https://github.com/settings/tokens/new?description=OC%20Console&scopes=repo';
+    'https://github.com/settings/tokens/new?description=OC%20Console&scopes=repo,workflow';
 
 /// In-app updater endpoints (public release, no token needed).
 const _updateCheckUrl =
