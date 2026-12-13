@@ -31,10 +31,13 @@ const _red = Color(0xFFF85149);
 const _blue = Color(0xFF58A6FF);
 const _orange = Color(0xFFFB923C);
 
-// Sign-in is token-only (see _makeTokenUrl below). This build-time client
-// ID is only a fallback for refreshing legacy expiring tokens; normal
-// token sign-in needs no configuration at all.
-const _githubClientId = String.fromEnvironment('GITHUB_CLIENT_ID');
+// GitHub App client ID for the approve-by-code (device flow) sign-in.
+// Client IDs are public identifiers (not secrets), so a default is safe;
+// token paste (see _makeTokenUrl below) remains as the fallback path.
+const _githubClientId = String.fromEnvironment(
+  'GITHUB_CLIENT_ID',
+  defaultValue: 'Iv23liEGK9Idv8IDxB9L',
+);
 
 /// One-tap token creation: GitHub's classic token page with the token
 /// name ("OC Console") and the `repo` + `workflow` scopes already filled
@@ -844,6 +847,10 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _refreshing = false;
   bool _showManualToken = false;
   bool _connecting = false;
+  bool _deviceConnecting = false;
+  bool _deviceCancelled = false;
+  String? _deviceUserCode;
+  String? _deviceVerificationUri;
   bool _statusIsError = false;
   String? _status;
 
@@ -1409,6 +1416,76 @@ class _ConsolePageState extends State<ConsolePage> {
       }
     } finally {
       if (mounted) setState(() => _connecting = false);
+    }
+  }
+
+  /// Approve-by-code sign-in (GitHub device flow): shows a one-time code,
+  /// opens GitHub's device page, polls until the user taps Authorize, then
+  /// saves the resulting token (+ refresh token) exactly like token paste.
+  Future<void> _connectWithGithubDevice() async {
+    if (_deviceConnecting || _connecting) return;
+    if (_githubClientId.trim().isEmpty) {
+      _setStatus('Use token sign-in below.', error: true);
+      return;
+    }
+    setState(() {
+      _deviceConnecting = true;
+      _deviceCancelled = false;
+      _deviceUserCode = null;
+      _deviceVerificationUri = null;
+    });
+    _setStatus('Opening GitHub approval…');
+    try {
+      // No `scope` param: this is a GitHub App client ID, so the token's
+      // permissions come from the app's configured permissions.
+      final auth = await requestDeviceAuthorization(clientId: _githubClientId);
+      if (!mounted) return;
+      setState(() {
+        _deviceUserCode = auth.userCode;
+        _deviceVerificationUri = auth.verificationUri;
+      });
+      await _open(auth.verificationUri);
+      if (!mounted) return;
+      _setStatus(
+        'Enter code ${auth.userCode} on the GitHub page, then tap Authorize.',
+      );
+      final result = await pollDeviceToken(
+        clientId: _githubClientId,
+        authorization: auth,
+        isCancelled: () => _deviceCancelled || !mounted,
+      );
+      await _storeAccessToken(
+        result.accessToken,
+        refreshToken: result.refreshToken,
+        expiresIn: result.expiresIn,
+      );
+      if (mounted) setState(() {});
+      final ok = await _fetchAndStoreUser();
+      if (!mounted || !_connected) return;
+      _setStatus(
+        _login != null
+            ? 'Connected as @$_login. You can send tasks now.'
+            : 'Connected. You can send tasks now.',
+      );
+      if (ok) {
+        _startPolling();
+        await _refreshReplies();
+        _loadRepoOptions();
+      }
+    } on DeviceFlowCancelled {
+      _setStatus('GitHub approval cancelled.');
+    } on DeviceFlowException catch (e) {
+      _setStatus(e.message, error: true);
+    } catch (e) {
+      if (mounted) _setStatus('GitHub approval failed: $e', error: true);
+    } finally {
+      if (mounted) {
+        setState(() {
+          _deviceConnecting = false;
+          _deviceUserCode = null;
+          _deviceVerificationUri = null;
+        });
+      }
     }
   }
 
@@ -3845,7 +3922,7 @@ class _ConsolePageState extends State<ConsolePage> {
                       Text(
                         connected
                             ? (_login != null ? '@$_login' : 'Connected')
-                            : 'Paste your GitHub token to connect.',
+                            : 'Approve below or paste a token to connect.',
                         style: const TextStyle(color: _muted, fontSize: 13),
                       ),
                     ],
@@ -3857,6 +3934,72 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             const SizedBox(height: 18),
             if (!connected) ...[
+              if (_githubClientId.trim().isNotEmpty) ...[
+                FilledButton.icon(
+                  onPressed: _deviceConnecting || _connecting
+                      ? null
+                      : _connectWithGithubDevice,
+                  style: _greenPillStyle(),
+                  icon: _deviceConnecting
+                      ? const SizedBox(
+                          width: 19,
+                          height: 19,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: Colors.white,
+                          ),
+                        )
+                      : const Icon(Icons.verified_user_outlined, size: 19),
+                  label: Text(
+                    _deviceConnecting
+                        ? 'Waiting for GitHub approval…'
+                        : 'Connect with GitHub (approve code)',
+                  ),
+                ),
+                if (_deviceUserCode != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    'Enter this code on the GitHub page:',
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: _muted, fontSize: 13),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    _deviceUserCode!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(
+                      fontSize: 26,
+                      fontWeight: FontWeight.w800,
+                      letterSpacing: 3,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      TextButton.icon(
+                        onPressed: _deviceVerificationUri == null
+                            ? null
+                            : () => _open(_deviceVerificationUri!),
+                        icon: const Icon(Icons.open_in_new, size: 16),
+                        label: const Text('Reopen GitHub page'),
+                      ),
+                      TextButton(
+                        onPressed: () =>
+                            setState(() => _deviceCancelled = true),
+                        child: const Text('Cancel'),
+                      ),
+                    ],
+                  ),
+                ],
+                const SizedBox(height: 14),
+                const Text(
+                  '…or paste a token below.',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: _muted, fontSize: 12.5),
+                ),
+                const SizedBox(height: 10),
+              ],
               TextField(
                 controller: _manualToken,
                 obscureText: !_showManualToken,
