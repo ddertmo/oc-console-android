@@ -201,4 +201,22 @@ void main() {
       expect(copy.body, contains('1 run will be permanently deleted'));
     });
   });
+
+  group('shouldConfirmBulkDelete', () {
+    test('suppresses the dialog only when opted out AND runs are selected', () {
+      expect(
+        shouldConfirmBulkDelete(skipConfirmed: true, runCount: 3),
+        isFalse,
+      );
+    });
+
+    test('always confirms when the user has not opted out', () {
+      expect(shouldConfirmBulkDelete(skipConfirmed: false, runCount: 2), isTrue);
+      expect(shouldConfirmBulkDelete(skipConfirmed: false, runCount: 0), isTrue);
+    });
+
+    test('reply-only and empty selections always confirm', () {
+      expect(shouldConfirmBulkDelete(skipConfirmed: true, runCount: 0), isTrue);
+    });
+  });
 }

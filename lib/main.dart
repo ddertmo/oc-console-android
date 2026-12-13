@@ -430,6 +430,16 @@ deleteRunsPermanently(
   );
 }
 
+/// Whether the bulk-delete confirmation is still required. A user who ticked
+/// "Never show again" only suppresses it for selections that actually contain
+/// runs (real, permanent GitHub deletions). Reply-only and empty selections
+/// keep confirming so harmless local hides stay explicit.
+bool shouldConfirmBulkDelete({
+  required bool skipConfirmed,
+  required int runCount,
+}) =>
+    runCount == 0 || !skipConfirmed;
+
 /// Serializes a run so a bookmark survives restarts (and still shows its
 /// details even if the run later drops out of the recent-runs list).
 Map<String, dynamic> workflowRunToBookmarkJson(WorkflowRunInfo run) => {
@@ -895,6 +905,9 @@ class _ConsolePageState extends State<ConsolePage> {
 
   // Bulk select/delete of CHAT/TASKS activity cards (local hide only).
   bool _selectionMode = false;
+  // Opt-in: skip the confirmation for run bulk-deletes once the user has
+  // ticked "Never show again" on the permanent-delete dialog.
+  bool _skipBulkDeleteConfirm = false;
   final Set<String> _selectedReplyKeys = {};
   // One stable GlobalKey per card, used to hit-test which card the finger
   // crossed while holding+dragging after a long-press.
@@ -1003,6 +1016,15 @@ class _ConsolePageState extends State<ConsolePage> {
     } catch (_) {}
   }
 
+  /// Persisted only when the user confirms the run-delete dialog with the
+  /// "Never show again" box ticked; cancel/dismiss never writes this flag.
+  Future<void> _persistSkipBulkDeleteConfirm() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setBool('skip_bulk_delete_confirm', true);
+    } catch (_) {}
+  }
+
   @override
   void initState() {
     super.initState();
@@ -1046,6 +1068,8 @@ class _ConsolePageState extends State<ConsolePage> {
     _buildOwner.text = prefs.getString('build_owner') ?? 'ddertmo';
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
+    _skipBulkDeleteConfirm =
+        prefs.getBool('skip_bulk_delete_confirm') ?? false;
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
     _hiddenIds.addAll(
@@ -3641,6 +3665,10 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Widget _buildComposer() {
     final isChat = _taskMode == 'chat';
+    final channelOpts = _chatChannelOptions;
+    final channelValue = channelOpts.any((o) => o.number == _issueNumber)
+        ? _issueNumber
+        : (channelOpts.isEmpty ? _issueNumber : channelOpts.first.number);
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(16),
@@ -3693,58 +3721,109 @@ class _ConsolePageState extends State<ConsolePage> {
               ),
             ),
             const SizedBox(height: 12),
-            Builder(
-              builder: (context) {
-                final chatTitle = _chatChannelOptions
-                    .firstWhere(
-                      (o) => o.number == _issueNumber,
-                      orElse: () => (number: _issueNumber, title: ''),
-                    )
-                    .title;
-                Widget infoRow(IconData icon, String text) => Padding(
-                  padding: const EdgeInsets.only(bottom: 4),
-                  child: Row(
-                    children: [
-                      Icon(icon, size: 14, color: _accent),
-                      const SizedBox(width: 6),
-                      Expanded(
+            _menuDropdown(
+              label: 'Sends to',
+              icon: Icons.send_outlined,
+              value: _slug,
+              options: _repoOptions,
+              enabled: !_busy,
+              onChanged: (value) async {
+                final parts = value.split('/');
+                if (parts.length == 2) {
+                  _owner.text = parts[0];
+                  _repo.text = parts[1];
+                }
+                await _save();
+                if (!mounted) return;
+                setState(() {});
+                _setStatus('Repository set to $value');
+                await _refreshReplies(manual: true);
+                unawaited(_loadBuildOptions());
+              },
+            ),
+            const SizedBox(height: 8),
+            Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text(
+                  'Chat channel',
+                  style: TextStyle(color: _muted, fontSize: 12),
+                ),
+                DropdownButton<int>(
+                  value: channelValue,
+                  isExpanded: true,
+                  underline: Container(height: 1, color: _border),
+                  items: [
+                    for (final option in channelOpts)
+                      DropdownMenuItem(
+                        value: option.number,
                         child: Text(
-                          text,
-                          style: const TextStyle(
-                            color: _muted,
-                            fontSize: 12,
-                            height: 1.4,
-                          ),
+                          '#${option.number} ${option.title}'.trim(),
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                    ],
-                  ),
-                );
-
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    infoRow(
-                      Icons.send_outlined,
-                      chatTitle.isEmpty
-                          ? 'Sends to: chat #$_issueNumber'
-                          : 'Sends to: #$_issueNumber $chatTitle',
-                    ),
-                    infoRow(
-                      Icons.build_outlined,
-                      isChat
-                          ? 'Chat only — no code build'
-                          : 'Builds in: $_buildSlug',
-                    ),
-                    infoRow(
-                      Icons.smart_toy_outlined,
+                    if (channelOpts.isEmpty)
+                      DropdownMenuItem(
+                        value: _issueNumber,
+                        child: Text('#$_issueNumber'),
+                      ),
+                  ],
+                  onChanged: _busy
+                      ? null
+                      : (value) async {
+                          if (value == null) return;
+                          _issue.text = '$value';
+                          await _save();
+                          if (!mounted) return;
+                          setState(() {});
+                          await _refreshReplies(manual: true);
+                        },
+                ),
+              ],
+            ),
+            if (!isChat) ...[
+              const SizedBox(height: 8),
+              _menuDropdown(
+                label: 'Builds in',
+                icon: Icons.build_outlined,
+                value: _buildSlug,
+                options: _repoOptions,
+                enabled: !_busy,
+                onChanged: (value) async {
+                  final parts = value.split('/');
+                  if (parts.length == 2) {
+                    _buildOwner.text = parts[0];
+                    _buildRepo.text = parts[1];
+                  }
+                  await _save();
+                  if (!mounted) return;
+                  setState(() {});
+                  _setStatus('Build repository set to $value');
+                  unawaited(_loadBuildOptions());
+                },
+              ),
+            ],
+            const SizedBox(height: 8),
+            Padding(
+              padding: const EdgeInsets.only(bottom: 4),
+              child: Row(
+                children: [
+                  Icon(Icons.smart_toy_outlined, size: 14, color: _accent),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
                       isChat
                           ? 'By: OpenCode assistant (auto-rotates models on limits)'
                           : 'By: OpenCode agent — auto-rotates models if one hits its limit',
+                      style: const TextStyle(
+                        color: _muted,
+                        fontSize: 12,
+                        height: 1.4,
+                      ),
                     ),
-                  ],
-                );
-              },
+                  ),
+                ],
+              ),
             ),
             const SizedBox(height: 8),
             TextField(
@@ -4494,12 +4573,22 @@ class _ConsolePageState extends State<ConsolePage> {
     required List<String> options,
     required void Function(String) onChanged,
     String emptyLabel = '(none)',
+    bool enabled = true,
+    IconData? icon,
   }) {
     final opts = options.contains(value) ? options : [value, ...options];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Text(label, style: const TextStyle(color: _muted, fontSize: 12)),
+        Row(
+          children: [
+            if (icon != null) ...[
+              Icon(icon, size: 14, color: _accent),
+              const SizedBox(width: 6),
+            ],
+            Text(label, style: const TextStyle(color: _muted, fontSize: 12)),
+          ],
+        ),
         DropdownButton<String>(
           value: opts.contains(value) ? value : opts.first,
           isExpanded: true,
@@ -4514,9 +4603,11 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
               ),
           ],
-          onChanged: (next) {
-            if (next != null) onChanged(next);
-          },
+          onChanged: enabled
+              ? (next) {
+                  if (next != null) onChanged(next);
+                }
+              : null,
         ),
       ],
     );
@@ -5054,7 +5145,7 @@ class _ConsolePageState extends State<ConsolePage> {
                   label: 'APK file name',
                   value: _assetController.text.trim(),
                   options: _assetOptions,
-                  emptyLabel: '(none — no download)',
+                  emptyLabel: '(none — Not built yet)',
                   onChanged: (value) {
                     _assetController.text = value;
                     _save();
@@ -5449,31 +5540,76 @@ class _ConsolePageState extends State<ConsolePage> {
     );
     if (selectedReplies.isEmpty && selectedRunKeys.isEmpty) return;
     final hasRuns = selectedRunKeys.isNotEmpty;
-    final ok = await showDialog<bool>(
-      context: context,
-      builder: (dialogContext) => AlertDialog(
-        backgroundColor: const Color(0xFF0E1319),
-        title: Text(copy.title),
-        content: Text(
-          copy.body,
-          style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+    var confirmed = true;
+    if (shouldConfirmBulkDelete(
+      skipConfirmed: _skipBulkDeleteConfirm,
+      runCount: selectedRunKeys.length,
+    )) {
+      var neverShow = false;
+      final result = await showDialog<({bool ok, bool neverShow})>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          backgroundColor: const Color(0xFF0E1319),
+          title: Text(copy.title),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                copy.body,
+                style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
+              ),
+              if (hasRuns) ...[
+                const SizedBox(height: 12),
+                StatefulBuilder(
+                  builder: (builderContext, setDialogState) =>
+                      CheckboxListTile(
+                    value: neverShow,
+                    onChanged: (value) =>
+                        setDialogState(() => neverShow = value ?? false),
+                    title: const Text(
+                      'Never show again',
+                      style: TextStyle(fontSize: 13),
+                    ),
+                    contentPadding: EdgeInsets.zero,
+                    controlAffinity: ListTileControlAffinity.leading,
+                    activeColor: _accent,
+                    checkColor: _bg,
+                  ),
+                ),
+              ],
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogContext).pop((
+                ok: false,
+                neverShow: false,
+              )),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              style: hasRuns
+                  ? FilledButton.styleFrom(backgroundColor: _red)
+                  : null,
+              onPressed: () => Navigator.of(dialogContext).pop((
+                ok: true,
+                neverShow: neverShow,
+              )),
+              child: Text(copy.button),
+            ),
+          ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.of(dialogContext).pop(false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            style: hasRuns
-                ? FilledButton.styleFrom(backgroundColor: _red)
-                : null,
-            onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: Text(copy.button),
-          ),
-        ],
-      ),
-    );
-    if (ok != true || !mounted) return;
+      );
+      confirmed = result?.ok ?? false;
+      // Only an explicit confirm with the box ticked persists the opt-out;
+      // Cancel, backdrop dismiss and back never do. Saved before deleting.
+      if (confirmed && result?.neverShow == true) {
+        _skipBulkDeleteConfirm = true;
+        await _persistSkipBulkDeleteConfirm();
+      }
+    }
+    if (!confirmed || !mounted) return;
 
     // Re-snapshot after the dialog: a poll can run while it is open. Keep
     // bookmarked/running/already-deleted runs protected and drop keys with no
