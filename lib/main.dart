@@ -4942,6 +4942,13 @@ class _ConsolePageState extends State<ConsolePage> {
                 height: 1.45,
               ),
             ),
+            const SizedBox(height: 4),
+            Text(
+              isTask
+                  ? 'Builds in: $_buildSlug · By: OpenCode agent (auto-rotates models on limits)'
+                  : 'Chat only — no code build · By: OpenCode assistant (auto-rotates models on limits)',
+              style: const TextStyle(color: _muted, fontSize: 12, height: 1.45),
+            ),
             const SizedBox(height: 12),
             SegmentedButton<String>(
               segments: const [
