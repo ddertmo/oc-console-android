@@ -437,8 +437,7 @@ deleteRunsPermanently(
 bool shouldConfirmBulkDelete({
   required bool skipConfirmed,
   required int runCount,
-}) =>
-    runCount == 0 || !skipConfirmed;
+}) => runCount == 0 || !skipConfirmed;
 
 /// Serializes a run so a bookmark survives restarts (and still shows its
 /// details even if the run later drops out of the recent-runs list).
@@ -610,25 +609,51 @@ class RunJobInfo {
 /// that look like errors, ANSI-stripped and capped. Pure helper.
 List<String> extractErrorLines(String logs) {
   final ansi = RegExp(r'\x1B\[[0-9;]*[A-Za-z]');
-  bool looksLikeError(String line) {
-    final lower = line.toLowerCase();
-    return lower.contains('error') ||
-        lower.contains('failed') ||
-        lower.contains('limit') ||
-        lower.contains('unavailable') ||
-        lower.contains('denied') ||
-        lower.contains('exception') ||
-        lower.contains('fatal');
-  }
+  final timestamp = RegExp(r'^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s*');
 
-  final picked = <String>[];
+  bool isStrong(String lower) =>
+      lower.contains('error:') ||
+      lower.contains('remote rejected') ||
+      lower.contains('without `workflow` scope') ||
+      lower.contains('refusing to allow') ||
+      lower.contains('build failed') ||
+      lower.contains('exit code 1') ||
+      lower.contains('operation was canceled') ||
+      lower.contains('operation was cancelled');
+
+  bool isWeak(String lower) =>
+      lower.contains('failed') ||
+      lower.contains('unavailable') ||
+      lower.contains('usage limit') ||
+      lower.contains('rate limit') ||
+      lower.contains('permission denied') ||
+      lower.contains('access denied') ||
+      lower.contains('fatal');
+
+  final strong = <String>[];
+  final weak = <String>[];
   for (final raw in logs.split('\n')) {
-    final line = raw.replaceAll(ansi, '').trim();
-    if (line.isEmpty || !looksLikeError(line)) continue;
+    var line = raw.replaceAll(ansi, '').trim();
+    if (line.isEmpty) continue;
     // GitHub's own runner annotations are noise for the user.
     if (line.startsWith('##[')) continue;
-    picked.add(line.length > 220 ? '${line.substring(0, 220)}…' : line);
+    line = line.replaceFirst(timestamp, '');
+    // Test-runner pass lines (checkmarks, .dart paths) mention words like
+    // "logError" / "access_denied" but are successes, not failures.
+    if (line.contains('✅') ||
+        line.contains('All tests passed') ||
+        line.contains('.dart:')) {
+      continue;
+    }
+    final lower = line.toLowerCase();
+    final shown = line.length > 220 ? '${line.substring(0, 220)}…' : line;
+    if (isStrong(lower)) {
+      if (strong.isEmpty || strong.last != shown) strong.add(shown);
+    } else if (isWeak(lower)) {
+      if (weak.isEmpty || weak.last != shown) weak.add(shown);
+    }
   }
+  final picked = strong.isNotEmpty ? strong : weak;
   const maxLines = 5;
   return picked.length <= maxLines
       ? picked
@@ -1068,8 +1093,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _buildOwner.text = prefs.getString('build_owner') ?? 'ddertmo';
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
-    _skipBulkDeleteConfirm =
-        prefs.getBool('skip_bulk_delete_confirm') ?? false;
+    _skipBulkDeleteConfirm = prefs.getBool('skip_bulk_delete_confirm') ?? false;
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
     _hiddenIds.addAll(
@@ -5562,8 +5586,7 @@ class _ConsolePageState extends State<ConsolePage> {
               if (hasRuns) ...[
                 const SizedBox(height: 12),
                 StatefulBuilder(
-                  builder: (builderContext, setDialogState) =>
-                      CheckboxListTile(
+                  builder: (builderContext, setDialogState) => CheckboxListTile(
                     value: neverShow,
                     onChanged: (value) =>
                         setDialogState(() => neverShow = value ?? false),
@@ -5582,20 +5605,18 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.of(dialogContext).pop((
-                ok: false,
-                neverShow: false,
-              )),
+              onPressed: () =>
+                  Navigator.of(dialogContext)
+                      .pop((ok: false, neverShow: false)),
               child: const Text('Cancel'),
             ),
             FilledButton(
               style: hasRuns
                   ? FilledButton.styleFrom(backgroundColor: _red)
                   : null,
-              onPressed: () => Navigator.of(dialogContext).pop((
-                ok: true,
-                neverShow: neverShow,
-              )),
+              onPressed: () =>
+                  Navigator.of(dialogContext)
+                      .pop((ok: true, neverShow: neverShow)),
               child: Text(copy.button),
             ),
           ],
