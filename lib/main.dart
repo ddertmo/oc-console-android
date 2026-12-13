@@ -1056,7 +1056,14 @@ class _ConsolePageState extends State<ConsolePage> {
       final remoteCode = int.tryParse('${data['version_code'] ?? ''}') ?? 0;
       final currentCode = await _currentVersionCode();
       if (remoteCode > currentCode) {
-        if (mounted) setState(() => _updateInfo = data);
+        if (mounted) {
+          setState(() {
+            _updateInfo = data;
+            // A fresh manual check always re-shows the banner (e.g. on the
+            // Inbox), even if it was dismissed earlier in this session.
+            _updateDismissed = false;
+          });
+        }
         if (manual) _setStatus('Update available.');
       } else if (manual) {
         _setStatus('You are up to date.');
@@ -4124,6 +4131,19 @@ class _ConsolePageState extends State<ConsolePage> {
                 icon: const Icon(Icons.add_comment_outlined, size: 20),
               ),
               IconButton(
+                tooltip: 'Check updates',
+                onPressed: _checkingUpdate
+                    ? null
+                    : () => _checkForUpdate(manual: true),
+                icon: _checkingUpdate
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.system_update_alt_outlined, size: 20),
+              ),
+              IconButton(
                 tooltip: 'Refresh',
                 onPressed: () => _refreshInbox(manual: true),
                 icon: const Icon(Icons.refresh, size: 20),
@@ -4152,6 +4172,7 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
           ],
           if (_status != null) ...[const SizedBox(height: 12), _buildStatus()],
+          _buildUpdateBanner(),
           const SizedBox(height: 14),
           Wrap(
             spacing: 8,
