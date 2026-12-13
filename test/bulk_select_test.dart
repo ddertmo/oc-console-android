@@ -35,4 +35,50 @@ void main() {
       expect(selectionKeysBetween(ordered, 'z', 'a'), isEmpty);
     });
   });
+
+  group('selectableRunKeys', () {
+    const slug = 'ddertmo/oc-console-android';
+    WorkflowRunInfo run(int id, {required String status, String? conclusion}) =>
+        WorkflowRunInfo(
+          id: id,
+          repoSlug: slug,
+          name: 'Build',
+          title: 'Build',
+          status: status,
+          conclusion: conclusion,
+        );
+    String key(int id) => '$slug#$id';
+
+    test('keeps success AND failure runs, in visual order', () {
+      final runs = [
+        run(1, status: 'completed', conclusion: 'success'),
+        run(2, status: 'completed', conclusion: 'failure'),
+      ];
+      expect(selectableRunKeys(runs, const {}), [key(1), key(2)]);
+    });
+
+    test('excludes running, bookmarked and already-deleted runs', () {
+      final runs = [
+        run(1, status: 'completed', conclusion: 'success'),
+        run(2, status: 'in_progress'),
+        run(3, status: 'completed', conclusion: 'failure'),
+      ];
+      expect(
+        selectableRunKeys(
+          runs,
+          {key(3)},
+          deletedKeys: {key(1)},
+        ),
+        isEmpty,
+      );
+      expect(
+        selectableRunKeys(runs, const {}),
+        [key(1), key(3)],
+      );
+    });
+
+    test('returns empty when there are no runs', () {
+      expect(selectableRunKeys(const [], const {}), isEmpty);
+    });
+  });
 }
