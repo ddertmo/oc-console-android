@@ -674,6 +674,21 @@ List<String> extractErrorLines(String logs) {
   return (done: done, total: total);
 }
 
+/// Whether a run's steps should keep refreshing while its detail sheet is
+/// open. Runs opened from a bare URL carry an empty status; treating those as
+/// "unknown" (no poll) keeps their existing amber progress-bar look intact.
+bool runStepsShouldPoll(String status) =>
+    status.isNotEmpty && status != 'completed';
+
+/// Cache merge rule for freshly fetched steps: a non-empty result wins, but
+/// an empty result never erases a previously good (non-empty) list — GitHub's
+/// jobs endpoint is eventually consistent for queued runs. Pure helper.
+List<RunJobInfo> mergeRunJobsCache(
+  List<RunJobInfo>? cached,
+  List<RunJobInfo> fresh,
+) =>
+    fresh.isNotEmpty || cached == null || cached.isEmpty ? fresh : cached;
+
 /// Hourglass that slowly rotates while a run/job/step is running, so
 /// progress in the Inbox and run details is visibly alive.
 class _AnimatedHourglass extends StatefulWidget {
@@ -944,6 +959,10 @@ class _ConsolePageState extends State<ConsolePage> {
   // selection so they stay visible and can be retried.
   final Set<String> _selectedRunKeys = {};
   final Map<String, GlobalKey> _runItemKeys = {};
+  // Cached jobs/steps per run so tapping a run shows its working flow at once
+  // (stale-while-revalidate). Timestamps throttle background prefetch.
+  final Map<String, List<RunJobInfo>> _runJobsCache = {};
+  final Map<String, DateTime> _runJobsFetchedAt = {};
 
   // Bot chat replies start collapsed to a short preview (session only).
   final Set<String> _expandedReplyKeys = {};
@@ -2499,12 +2518,33 @@ class _ConsolePageState extends State<ConsolePage> {
         final aliveRunKeys = _runs.map((r) => r.key).toSet();
         _selectedRunKeys.retainWhere(aliveRunKeys.contains);
         _runItemKeys.removeWhere((key, _) => !aliveRunKeys.contains(key));
+        _runJobsCache.removeWhere((key, _) => !aliveRunKeys.contains(key));
+        _runJobsFetchedAt.removeWhere((key, _) => !aliveRunKeys.contains(key));
         for (final run in merged) {
           if (_bookmarkedRuns.containsKey(run.key)) {
             _bookmarkedRuns[run.key] = run;
           }
         }
       });
+      // Prefetch steps for a few running runs: tapping one then shows its
+      // steps immediately instead of a blank "Loading steps…" wait. Completed
+      // runs are skipped and each run is throttled to one fetch per 15s.
+      var prefetched = 0;
+      for (final run in _runs) {
+        if (prefetched >= 3) break;
+        if (!runStepsShouldPoll(run.status)) continue;
+        final last = _runJobsFetchedAt[run.key];
+        if (last != null &&
+            DateTime.now().difference(last) < const Duration(seconds: 15)) {
+          continue;
+        }
+        prefetched++;
+        unawaited(
+          _fetchRunJobs(run).catchError(
+            (Object _) => const <RunJobInfo>[],
+          ),
+        );
+      }
     } catch (e) {
       // Best-effort: the chat/task list above still works without runs.
       AppLog.add('refreshRuns failed: $e');
@@ -2545,16 +2585,22 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   Future<List<RunJobInfo>> _fetchRunJobs(WorkflowRunInfo run) async {
+    _runJobsFetchedAt[run.key] = DateTime.now();
     final res = await _authedGet(
       Uri.parse(
         'https://api.github.com/repos/${run.repoSlug}'
         '/actions/runs/${run.id}/jobs?per_page=100',
       ),
-    );
+    ).timeout(const Duration(seconds: 15));
     if (res.statusCode != 200) {
       throw Exception(_errorMessage(res));
     }
-    return parseRunJobs(jsonDecode(res.body));
+    final fresh = parseRunJobs(jsonDecode(res.body));
+    // Only a successful fetch may touch the cache: a timeout/error or an
+    // empty response never erases a previously good list.
+    final jobs = mergeRunJobsCache(_runJobsCache[run.key], fresh);
+    _runJobsCache[run.key] = jobs;
+    return jobs;
   }
 
   /// Fetches a failed job's plain-text log and extracts the error lines, so
@@ -2571,7 +2617,7 @@ class _ConsolePageState extends State<ConsolePage> {
           'https://api.github.com/repos/${run.repoSlug}'
           '/actions/jobs/$jobId/logs',
         ),
-      );
+      ).timeout(const Duration(seconds: 15));
       if (res.statusCode != 200) return null;
       final lines = extractErrorLines(res.body);
       return lines.isEmpty ? null : lines.join('\n');
@@ -2795,6 +2841,8 @@ class _ConsolePageState extends State<ConsolePage> {
         _deletedRunKeys.add(run.key);
         await _saveRunActions();
         if (!mounted) return;
+        _runJobsCache.remove(run.key);
+        _runJobsFetchedAt.remove(run.key);
         setState(() {
           _runs.removeWhere((r) => r.key == run.key);
           _bookmarkedRuns.remove(run.key);
@@ -2816,13 +2864,109 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Builds the jobs/steps list shown in a run's detail sheet. Kept separate
+  /// so the live-refresh builder in [_showRunDetail] stays small.
+  Widget _runStepsContent(WorkflowRunInfo run, List<RunJobInfo> jobs) {
+    final counts = runStepCounts(jobs);
+    RunJobInfo? failedJob;
+    for (final j in jobs) {
+      if (j.isFailure) {
+        failedJob = j;
+        break;
+      }
+    }
+    final failing = failedJob;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (failing != null) _buildFailureReason(run, failing),
+        if (counts.total > 0) ...[
+          LinearProgressIndicator(
+            value: counts.done / counts.total,
+            color: _accent,
+            backgroundColor: _border,
+          ),
+          const SizedBox(height: 4),
+          Text(
+            '${counts.done} of ${counts.total} steps done',
+            style: const TextStyle(color: _muted, fontSize: 12),
+          ),
+          const SizedBox(height: 14),
+        ],
+        for (final job in jobs) ...[
+          Row(
+            children: [
+              _statusIconWidget(job.status, job.conclusion, 17),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  job.name,
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Text(
+                workflowStateLabel(job.status, job.conclusion),
+                style: TextStyle(
+                  color: _statusColor(job.status, job.conclusion),
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ],
+          ),
+          for (final step in job.steps)
+            Padding(
+              padding: const EdgeInsets.only(left: 25, top: 6),
+              child: Row(
+                children: [
+                  _statusIconWidget(step.status, step.conclusion, 14),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      step.name,
+                      style: const TextStyle(
+                        color: Color(0xFFC9D1D9),
+                        fontSize: 12.5,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          const SizedBox(height: 14),
+        ],
+      ],
+    );
+  }
+
   /// Opens a run's jobs/steps inside the app (replaces the old external
   /// "View run" / "View build" browser links).
+  ///
+  /// Steps show stale-while-revalidate: anything cached appears on the first
+  /// frame, then refreshes while the sheet is open for a running run. A
+  /// stalled request can no longer leave the user staring at a spinner.
   Future<void> _showRunDetail(WorkflowRunInfo run) async {
     if (!mounted) return;
-    final jobsFuture = _fetchRunJobs(run);
+    List<RunJobInfo>? lastGoodJobs = _runJobsCache[run.key];
+    Future<List<RunJobInfo>> jobsFuture = _fetchRunJobs(run);
     final color = _statusColor(run.status, run.conclusion);
-    await showModalBottomSheet<void>(
+    final shouldPoll = runStepsShouldPoll(run.status);
+
+    Timer? pollTimer;
+    bool sheetOpen = true;
+    StateSetter? setStepsState;
+    BuildContext? sheetCtx;
+
+    void refreshSteps() {
+      if (!sheetOpen || !(sheetCtx?.mounted ?? false)) return;
+      jobsFuture = _fetchRunJobs(run);
+      setStepsState?.call(() {});
+    }
+
+    final sheetFuture = showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: _card,
@@ -2933,125 +3077,78 @@ class _ConsolePageState extends State<ConsolePage> {
                   },
                 ),
                 const Divider(height: 24),
-                FutureBuilder<List<RunJobInfo>>(
-                  future: jobsFuture,
-                  builder: (context, snapshot) {
-                    if (snapshot.connectionState != ConnectionState.done) {
-                      return const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 16),
-                        child: Row(
-                          children: [
-                            SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            ),
-                            SizedBox(width: 10),
-                            Text(
-                              'Loading steps…',
-                              style: TextStyle(color: _muted, fontSize: 13),
-                            ),
-                          ],
-                        ),
-                      );
-                    }
-                    if (snapshot.hasError) {
-                      return Text(
-                        'Could not load the steps for this run here. '
-                        'Pull down in the Inbox to try again.',
-                        style: const TextStyle(
-                          color: _red,
-                          fontSize: 13,
-                          height: 1.5,
-                        ),
-                      );
-                    }
-                    final jobs = snapshot.data ?? const <RunJobInfo>[];
-                    if (jobs.isEmpty) {
-                      return const Text(
-                        'No steps are available for this run yet.',
-                        style: TextStyle(color: _muted, fontSize: 13),
-                      );
-                    }
-                    final counts = runStepCounts(jobs);
-                    RunJobInfo? failedJob;
-                    for (final j in jobs) {
-                      if (j.isFailure) {
-                        failedJob = j;
-                        break;
-                      }
-                    }
-                    return Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (failedJob != null)
-                          _buildFailureReason(run, failedJob!),
-                        if (counts.total > 0) ...[
-                          LinearProgressIndicator(
-                            value: counts.done / counts.total,
-                            color: _accent,
-                            backgroundColor: _border,
-                          ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '${counts.done} of ${counts.total} steps done',
-                            style: const TextStyle(color: _muted, fontSize: 12),
-                          ),
-                          const SizedBox(height: 14),
-                        ],
-                        for (final job in jobs) ...[
-                          Row(
-                            children: [
-                              _statusIconWidget(job.status, job.conclusion, 17),
-                              const SizedBox(width: 8),
-                              Expanded(
-                                child: Text(
-                                  job.name,
-                                  style: const TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w700,
+                StatefulBuilder(
+                  builder: (context, setSteps) {
+                    sheetCtx = context;
+                    setStepsState = setSteps;
+                    return FutureBuilder<List<RunJobInfo>>(
+                      future: jobsFuture,
+                      initialData: lastGoodJobs,
+                      builder: (context, snapshot) {
+                        if (snapshot.hasData && snapshot.data!.isNotEmpty) {
+                          lastGoodJobs = snapshot.data;
+                        }
+                        // Data first: cached/stale steps appear immediately,
+                        // spinner only when there is nothing to show at all.
+                        final jobs = lastGoodJobs ?? const <RunJobInfo>[];
+                        if (jobs.isNotEmpty) {
+                          return _runStepsContent(run, jobs);
+                        }
+                        if (snapshot.connectionState != ConnectionState.done) {
+                          return const Padding(
+                            padding: EdgeInsets.symmetric(vertical: 16),
+                            child: Row(
+                              children: [
+                                SizedBox(
+                                  width: 18,
+                                  height: 18,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                    color: _orange,
                                   ),
+                                ),
+                                SizedBox(width: 10),
+                                Text(
+                                  'Loading steps…',
+                                  style: TextStyle(color: _muted, fontSize: 13),
+                                ),
+                              ],
+                            ),
+                          );
+                        }
+                        if (snapshot.hasError) {
+                          final timedOut = snapshot.error is TimeoutException;
+                          return Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                timedOut
+                                    ? 'Loading the steps timed out. Check your '
+                                        'connection and try again.'
+                                    : 'Could not load the steps for this run '
+                                        'here.',
+                                style: const TextStyle(
+                                  color: _red,
+                                  fontSize: 13,
+                                  height: 1.5,
                                 ),
                               ),
-                              Text(
-                                workflowStateLabel(job.status, job.conclusion),
-                                style: TextStyle(
-                                  color: _statusColor(
-                                    job.status,
-                                    job.conclusion,
-                                  ),
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
+                              const SizedBox(height: 8),
+                              TextButton.icon(
+                                onPressed: refreshSteps,
+                                icon: const Icon(Icons.refresh, size: 16),
+                                label: const Text('Retry'),
                               ),
                             ],
-                          ),
-                          for (final step in job.steps)
-                            Padding(
-                              padding: const EdgeInsets.only(left: 25, top: 6),
-                              child: Row(
-                                children: [
-                                  _statusIconWidget(
-                                    step.status,
-                                    step.conclusion,
-                                    14,
-                                  ),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      step.name,
-                                      style: const TextStyle(
-                                        color: Color(0xFFC9D1D9),
-                                        fontSize: 12.5,
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ),
-                            ),
-                          const SizedBox(height: 14),
-                        ],
-                      ],
+                          );
+                        }
+                        return Text(
+                          run.isCompleted
+                              ? 'No steps are available for this run yet.'
+                              : 'Steps will appear here as the run works…',
+                          style: const TextStyle(color: _muted, fontSize: 13),
+                        );
+                      },
                     );
                   },
                 ),
@@ -3061,6 +3158,17 @@ class _ConsolePageState extends State<ConsolePage> {
         ),
       ),
     );
+
+    // Keep the working flow live while the sheet is open for a running run.
+    if (shouldPoll) {
+      pollTimer = Timer.periodic(
+        const Duration(seconds: 12),
+        (_) => refreshSteps(),
+      );
+    }
+    await sheetFuture;
+    sheetOpen = false;
+    pollTimer?.cancel();
   }
 
   Future<void> _showRunDetailForUrl(String url) async {
