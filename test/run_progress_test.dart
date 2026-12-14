@@ -60,4 +60,27 @@ void main() {
       expect(counts.total, 1);
     });
   });
+
+  group('mergeRunJobsCache', () {
+    const cached = [
+      RunJobInfo(name: 'build', status: 'in_progress'),
+    ];
+    const fresh = [
+      RunJobInfo(name: 'build', status: 'completed'),
+      RunJobInfo(name: 'post', status: 'queued'),
+    ];
+
+    test('fresh non-empty steps replace the cached list', () {
+      expect(mergeRunJobsCache(cached, fresh), same(fresh));
+    });
+
+    test('an empty fetch never erases a good cached list', () {
+      expect(mergeRunJobsCache(cached, const <RunJobInfo>[]), same(cached));
+    });
+
+    test('an empty cache accepts any fresh list', () {
+      expect(mergeRunJobsCache(null, fresh), same(fresh));
+      expect(mergeRunJobsCache(const <RunJobInfo>[], fresh), same(fresh));
+    });
+  });
 }
