@@ -73,6 +73,22 @@ usage limit reached for this model
     });
   });
 
+  group('friendlyGitHubMessage', () {
+    test('explains the integration 403 in plain words', () {
+      final text = friendlyGitHubMessage(
+        'Resource not accessible by integration',
+      );
+      expect(text, contains('Resource not accessible by integration'));
+      expect(text, contains('approve-code sign-in lacks permission'));
+      expect(text, contains('token sign-in'));
+    });
+
+    test('passes other messages through unchanged', () {
+      expect(friendlyGitHubMessage('Not Found'), 'Not Found');
+      expect(friendlyGitHubMessage(''), '');
+    });
+  });
+
   group('RunJobInfo.isFailure', () {
     test('true only for completed non-success jobs', () {
       expect(

@@ -172,6 +172,18 @@ class OcConsoleApp extends StatelessWidget {
   }
 }
 
+/// Translates GitHub's cryptic integration-permission 403 (shown when
+/// signed in via approve-code/GitHub App without Actions/Secrets
+/// permission) into plain words with the fix. Pure helper.
+String friendlyGitHubMessage(String serverMessage) {
+  if (serverMessage.contains('Resource not accessible by integration')) {
+    return '$serverMessage — approve-code sign-in lacks permission for '
+        'this. Use token sign-in, or set Actions/Secrets permissions on '
+        'the GitHub App and reconnect.';
+  }
+  return serverMessage;
+}
+
 /// Extracts the ready-to-send task block the chat assistant appends when
 /// the user describes a bug/feature (see PREFERENCES.md in the console
 /// repo): text between `---TASK---` and `---END TASK---` markers.
@@ -777,8 +789,7 @@ bool runStepsShouldPoll(String status) =>
 List<RunJobInfo> mergeRunJobsCache(
   List<RunJobInfo>? cached,
   List<RunJobInfo> fresh,
-) =>
-    fresh.isNotEmpty || cached == null || cached.isEmpty ? fresh : cached;
+) => fresh.isNotEmpty || cached == null || cached.isEmpty ? fresh : cached;
 
 /// Hourglass that slowly rotates while a run/job/step is running, so
 /// progress in the Inbox and run details is visibly alive.
@@ -1907,12 +1918,17 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   String _errorMessage(http.Response res) {
+    var message = '';
     try {
       final data = jsonDecode(res.body);
-      if (data is Map && data['message'] != null)
-        return data['message'].toString();
+      if (data is Map && data['message'] != null) {
+        message = data['message'].toString();
+      }
     } catch (_) {}
-    return res.body.length > 240 ? res.body.substring(0, 240) : res.body;
+    if (message.isEmpty) {
+      message = res.body.length > 240 ? res.body.substring(0, 240) : res.body;
+    }
+    return friendlyGitHubMessage(message);
   }
 
   Future<void> _ensureConsoleRepoAccess({bool quiet = false}) async {
@@ -2631,9 +2647,7 @@ class _ConsolePageState extends State<ConsolePage> {
         }
         prefetched++;
         unawaited(
-          _fetchRunJobs(run).catchError(
-            (Object _) => const <RunJobInfo>[],
-          ),
+          _fetchRunJobs(run).catchError((Object _) => const <RunJobInfo>[]),
         );
       }
     } catch (e) {
@@ -3231,9 +3245,9 @@ class _ConsolePageState extends State<ConsolePage> {
                               Text(
                                 timedOut
                                     ? 'Loading the steps timed out. Check your '
-                                        'connection and try again.'
+                                          'connection and try again.'
                                     : 'Could not load the steps for this run '
-                                        'here.',
+                                          'here.',
                                 style: const TextStyle(
                                   color: _red,
                                   fontSize: 13,
