@@ -35,6 +35,13 @@ class AppLog {
   }
 
   static void add(String message) {
+    // Suppress repeats of the same line within the last few entries (e.g.
+    // a polling/opening failure logged over and over) so the log stays
+    // readable instead of flooding with identical errors.
+    final recent = _lines.length > 5
+        ? _lines.sublist(_lines.length - 5)
+        : _lines;
+    if (recent.any((line) => line.endsWith(' $message'))) return;
     _lines.add('${_stamp(DateTime.now())} $message');
     if (_lines.length > _maxLines) {
       _lines.removeRange(0, _lines.length - _maxLines);
