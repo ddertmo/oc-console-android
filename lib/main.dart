@@ -660,6 +660,97 @@ List<String> extractErrorLines(String logs) {
       : picked.sublist(picked.length - maxLines);
 }
 
+/// Cleans a reply / PR body for display in the app. The ready-to-send task
+/// block, `<sub>`/`<details>`/HTML noise and bot status lines are stripped.
+/// Fenced code blocks are kept line-for-line — indentation, `#`, `**` and
+/// backticks inside a fence are left alone so code stays copyable. Set
+/// [forCopy] to keep the fence markers and skip the 700-character display cap
+/// (the Copy button uses this so a pasted reply is complete and un-mangled).
+/// Pure top-level helper (unit-testable).
+String cleanReplyBody(String value, {bool forCopy = false}) {
+  // Strip the ready-to-send task block and hidden HTML before walking lines.
+  // It is shown as a button, not raw text, and must never leak into a copy.
+  var text = value.replaceAll(
+    RegExp(r'---TASK---[\s\S]*?---END TASK---'),
+    '',
+  );
+  text = text.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
+  text = text.replaceAll(
+    RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
+    '',
+  );
+  text = text.replaceAll(RegExp(r'<[^>]+>'), '');
+  const skipExact = {
+    '✅ Done',
+    '❌ Failed',
+    '⏳ Working on it...',
+    '⏳ Working on it…',
+    '💬 Assistant',
+  };
+  final fence = RegExp(r'^\s*(```|~~~)');
+  final lines = <String>[];
+  var inFence = false;
+  for (final raw in text.split('\n')) {
+    if (fence.hasMatch(raw)) {
+      // Keep the fence markers only for a verbatim paste; display drops them
+      // so a code block reads as plain text.
+      if (forCopy) lines.add(raw.trimRight());
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) {
+      // Inside a fence keep every character: indentation, '#', '**',
+      // backticks and repeated spaces are all meaningful in code.
+      lines.add(raw);
+      continue;
+    }
+    var line = raw.trim();
+    line = line.replaceAll(RegExp(r'^/(oc|opencode)[[:space:]]+'), '');
+    if (line.startsWith('[CHAT]')) line = line.substring(6).trim();
+    if (line == '_Sent from OC Console on Android._') continue;
+    if (line.isEmpty) continue;
+    if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
+        .hasMatch(line)) {
+      continue;
+    }
+    if (RegExp(r'^https://github\.com/\S+/actions/runs/\d+\s*$')
+        .hasMatch(line)) {
+      continue;
+    }
+    if (RegExp(r'^https://github\.com/\S+/pull/\d+\s*$').hasMatch(line)) {
+      continue;
+    }
+    if (line.contains('/releases/download/')) continue;
+    line = line.replaceAll(
+      RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
+      '',
+    );
+    line = line.replaceAll(RegExp(r'https://github\.com/\S+/pull/\d+'), '');
+    line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
+    line = line.replaceAll('**', '').replaceAll('`', '');
+    line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
+    line = line.replaceAll(RegExp(r'[:\s]+$'), '');
+    if (line.isEmpty || skipExact.contains(line)) continue;
+    lines.add(line);
+  }
+  if (lines.isEmpty) return '';
+  // Strip the command that started the message ("/oc …" -> "…").
+  if (lines.first.startsWith('/')) {
+    final space = lines.first.indexOf(' ');
+    if (space > 0) {
+      lines[0] = lines.first.substring(space + 1).trim();
+    } else {
+      lines.removeAt(0);
+    }
+    lines.removeWhere((l) => l.isEmpty);
+    if (lines.isEmpty) return '';
+  }
+  var out = lines.join('\n');
+  // The display preview is capped; a copy must include the full text.
+  if (!forCopy && out.length > 700) out = '${out.substring(0, 700)}…';
+  return out;
+}
+
 /// How many steps (across all jobs) are completed vs total, for the
 /// run-details progress bar. Pure helper (unit-testable).
 ({int done, int total}) runStepCounts(List<RunJobInfo> jobs) {
@@ -1747,7 +1838,7 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             if (_updateError != null) ...[
               const SizedBox(height: 8),
-              Text(
+              SelectableText(
                 _updateError!,
                 style: const TextStyle(color: _red, fontSize: 12),
               ),
@@ -2672,13 +2763,29 @@ class _ConsolePageState extends State<ConsolePage> {
                 style: const TextStyle(fontSize: 12.5, height: 1.5),
               ),
               const SizedBox(height: 10),
-              FilledButton.tonalIcon(
-                onPressed: () {
-                  Navigator.of(context).pop();
-                  _fixFailedRun(run, job, text);
-                },
-                icon: const Icon(Icons.handyman_outlined, size: 16),
-                label: const Text('Fix this'),
+              Row(
+                children: [
+                  FilledButton.tonalIcon(
+                    onPressed: () {
+                      Navigator.of(context).pop();
+                      _fixFailedRun(run, job, text);
+                    },
+                    icon: const Icon(Icons.handyman_outlined, size: 16),
+                    label: const Text('Fix this'),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton(
+                    tooltip: 'Copy error',
+                    visualDensity: VisualDensity.compact,
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                    onPressed: () async {
+                      await Clipboard.setData(ClipboardData(text: text));
+                      if (mounted) _showMessage('Error copied.');
+                    },
+                    icon: const Icon(Icons.copy, size: 18, color: _muted),
+                  ),
+                ],
               ),
             ],
           ),
@@ -3281,7 +3388,7 @@ class _ConsolePageState extends State<ConsolePage> {
                         ),
                         const SizedBox(width: 8),
                         Expanded(
-                          child: Text(
+                          child: SelectableText(
                             title.isEmpty ? 'Pull request #$number' : title,
                             style: const TextStyle(
                               fontSize: 16,
@@ -3313,7 +3420,7 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                     if (body.isNotEmpty) ...[
                       const SizedBox(height: 12),
-                      Text(
+                      SelectableText(
                         body,
                         style: const TextStyle(
                           color: Color(0xFFC9D1D9),
@@ -4083,7 +4190,7 @@ class _ConsolePageState extends State<ConsolePage> {
           ),
           const SizedBox(width: 8),
           Expanded(
-            child: Text(
+            child: SelectableText(
               _status!,
               style: TextStyle(color: color, fontSize: 12.5, height: 1.4),
             ),
@@ -5348,72 +5455,9 @@ class _ConsolePageState extends State<ConsolePage> {
     );
   }
 
-  String _cleanBody(String value) {
-    // The ready-to-send task block is shown as a button, not raw text.
-    var text = value.replaceAll(
-      RegExp(r'---TASK---[\s\S]*?---END TASK---'),
-      '',
-    );
-    text = text.replaceAll(RegExp(r'<sub>[\s\S]*?</sub>'), '');
-    text = text.replaceAll(
-      RegExp(r'<details[\s\S]*?</details>', caseSensitive: false),
-      '',
-    );
-    text = text.replaceAll(RegExp(r'<[^>]+>'), '');
-    const skipExact = {
-      '✅ Done',
-      '❌ Failed',
-      '⏳ Working on it...',
-      '⏳ Working on it…',
-      '💬 Assistant',
-    };
-    final lines = <String>[];
-    for (final raw in text.split('\n')) {
-      var line = raw.trim();
-      line = line.replaceAll(RegExp(r'^/(oc|opencode)[[:space:]]+'), '');
-      if (line.startsWith('[CHAT]')) line = line.substring(6).trim();
-      if (line == '_Sent from OC Console on Android._') continue;
-      if (line.isEmpty) continue;
-      if (RegExp(r'^[-*]\s*(Run|Eyes|Planner|Reviewer|Builder|Vision)\b')
-          .hasMatch(line)) {
-        continue;
-      }
-      if (RegExp(r'^https://github\.com/\S+/actions/runs/\d+\s*$')
-          .hasMatch(line)) {
-        continue;
-      }
-      if (RegExp(r'^https://github\.com/\S+/pull/\d+\s*$').hasMatch(line)) {
-        continue;
-      }
-      if (line.contains('/releases/download/')) continue;
-      line = line.replaceAll(
-        RegExp(r'https://github\.com/\S+/actions/runs/\d+'),
-        '',
-      );
-      line = line.replaceAll(RegExp(r'https://github\.com/\S+/pull/\d+'), '');
-      line = line.replaceAll(RegExp(r'^#{1,6}\s*'), '');
-      line = line.replaceAll('**', '').replaceAll('`', '');
-      line = line.replaceAll(RegExp(r'\s+'), ' ').trim();
-      line = line.replaceAll(RegExp(r'[:\s]+$'), '');
-      if (line.isEmpty || skipExact.contains(line)) continue;
-      lines.add(line);
-    }
-    if (lines.isEmpty) return '';
-    // Strip the command that started the message ("/oc …" -> "…").
-    if (lines.first.startsWith('/')) {
-      final space = lines.first.indexOf(' ');
-      if (space > 0) {
-        lines[0] = lines.first.substring(space + 1).trim();
-      } else {
-        lines.removeAt(0);
-      }
-      lines.removeWhere((l) => l.isEmpty);
-      if (lines.isEmpty) return '';
-    }
-    var out = lines.join('\n');
-    if (out.length > 700) out = '${out.substring(0, 700)}…';
-    return out;
-  }
+  // Display cleaning lives in the pure top-level helper so it can be unit
+  // tested and shared with the Copy button (which uses forCopy: true).
+  String _cleanBody(String value) => cleanReplyBody(value);
 
   Future<void> _deleteActivity(_Reply reply) async {
     final ok = await showDialog<bool>(
@@ -6636,38 +6680,10 @@ class _ConsolePageState extends State<ConsolePage> {
               });
             }
           : null,
-      onLongPressStart: (_) {
-        HapticFeedback.selectionClick();
-        setState(() {
-          _selectionMode = true;
-          _selectedReplyKeys.add(key);
-        });
-      },
-      onLongPressMoveUpdate: (details) {
-        // The long-press recognizer keeps firing on the first-held card, so
-        // `key` is the anchor; hit-test the card currently under the finger.
-        String? hit;
-        for (final otherKey in orderedKeys) {
-          final ctx = _replyItemKeys[otherKey]?.currentContext;
-          if (ctx == null) continue;
-          final box = ctx.findRenderObject();
-          if (box is! RenderBox || !box.hasSize) continue;
-          final local = box.globalToLocal(details.globalPosition);
-          if (local.dx >= 0 &&
-              local.dy >= 0 &&
-              local.dx <= box.size.width &&
-              local.dy <= box.size.height) {
-            hit = otherKey;
-            break;
-          }
-        }
-        if (hit == null || hit == key) return;
-        final range = selectionKeysBetween(orderedKeys, key, hit);
-        final added = range.where((k) => !_selectedReplyKeys.contains(k));
-        if (added.isEmpty) return;
-        // Drag only ever union-selects; it never deselects a crossed card.
-        setState(() => _selectedReplyKeys.addAll(added));
-      },
+      // Long-press to multi-select lives on the header row only. The body is
+      // a SelectableText, so a body long-press now selects text (no competing
+      // ancestor recognizer eating the gesture arena). Hold the header row to
+      // enter/drag multi-select.
       child: AbsorbPointer(
         // Selection mode makes every inner button inert, so selection taps
         // can't accidentally merge a PR, open a link or delete a single card.
@@ -6690,74 +6706,131 @@ class _ConsolePageState extends State<ConsolePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  if (_selectionMode) ...[
-                    Icon(
-                      selected
-                          ? Icons.check_box
-                          : Icons.check_box_outline_blank,
-                      size: 20,
-                      color: selected ? _accent : _muted,
-                    ),
+              GestureDetector(
+                onLongPressStart: (_) {
+                  HapticFeedback.selectionClick();
+                  setState(() {
+                    _selectionMode = true;
+                    _selectedReplyKeys.add(key);
+                  });
+                },
+                onLongPressMoveUpdate: (details) {
+                  // The long-press recognizer keeps firing on the first-held
+                  // card, so `key` is the anchor; hit-test the card currently
+                  // under the finger.
+                  String? hit;
+                  for (final otherKey in orderedKeys) {
+                    final ctx = _replyItemKeys[otherKey]?.currentContext;
+                    if (ctx == null) continue;
+                    final box = ctx.findRenderObject();
+                    if (box is! RenderBox || !box.hasSize) continue;
+                    final local = box.globalToLocal(details.globalPosition);
+                    if (local.dx >= 0 &&
+                        local.dy >= 0 &&
+                        local.dx <= box.size.width &&
+                        local.dy <= box.size.height) {
+                      hit = otherKey;
+                      break;
+                    }
+                  }
+                  if (hit == null || hit == key) return;
+                  final range = selectionKeysBetween(orderedKeys, key, hit);
+                  final added =
+                      range.where((k) => !_selectedReplyKeys.contains(k));
+                  if (added.isEmpty) return;
+                  // Drag only ever union-selects; never deselects a card.
+                  setState(() => _selectedReplyKeys.addAll(added));
+                },
+                child: Row(
+                  children: [
+                    if (_selectionMode) ...[
+                      Icon(
+                        selected
+                            ? Icons.check_box
+                            : Icons.check_box_outline_blank,
+                        size: 20,
+                        color: selected ? _accent : _muted,
+                      ),
+                      const SizedBox(width: 6),
+                    ],
+                    Icon(icon, size: 17, color: color),
                     const SizedBox(width: 6),
-                  ],
-                  Icon(icon, size: 17, color: color),
-                  const SizedBox(width: 6),
-                  Text(
-                    label,
-                    style: TextStyle(
-                      color: color,
-                      fontSize: 13,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                  const Spacer(),
-                  Text(
-                    _ago(reply.created),
-                    style: const TextStyle(color: _muted, fontSize: 11),
-                  ),
-                  if (!_selectionMode)
-                    IconButton(
-                      tooltip: 'Delete activity',
-                      visualDensity: VisualDensity.compact,
-                      onPressed: () => _deleteActivity(reply),
-                      icon: const Icon(
-                        Icons.delete_outline,
-                        size: 18,
-                        color: _muted,
+                    Text(
+                      label,
+                      style: TextStyle(
+                        color: color,
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
                       ),
                     ),
-                ],
+                    const Spacer(),
+                    Text(
+                      _ago(reply.created),
+                      style: const TextStyle(color: _muted, fontSize: 11),
+                    ),
+                    if (!_selectionMode && clean.isNotEmpty)
+                      IconButton(
+                        tooltip: 'Copy',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        onPressed: () async {
+                          await Clipboard.setData(
+                            ClipboardData(
+                              text: cleanReplyBody(reply.body, forCopy: true),
+                            ),
+                          );
+                          if (mounted) _showMessage('Copied.');
+                        },
+                        icon: const Icon(
+                          Icons.copy,
+                          size: 18,
+                          color: _muted,
+                        ),
+                      ),
+                    if (!_selectionMode)
+                      IconButton(
+                        tooltip: 'Delete activity',
+                        visualDensity: VisualDensity.compact,
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints(),
+                        onPressed: () => _deleteActivity(reply),
+                        icon: const Icon(
+                          Icons.delete_outline,
+                          size: 18,
+                          color: _muted,
+                        ),
+                      ),
+                  ],
+                ),
               ),
               if (clean.isNotEmpty) ...[
                 const SizedBox(height: 6),
-                GestureDetector(
-                  onTap: previewable && !_selectionMode
-                      ? () {
-                          setState(() {
-                            if (!_expandedReplyKeys.add(key)) {
-                              _expandedReplyKeys.remove(key);
-                            }
-                          });
-                        }
-                      : null,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        clean,
-                        maxLines: expanded ? null : 3,
-                        overflow: expanded ? null : TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13,
-                          height: 1.55,
-                          color: Color(0xFFC9D1D9),
-                        ),
+                Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    SelectableText(
+                      clean,
+                      maxLines: expanded ? null : 3,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        height: 1.55,
+                        color: Color(0xFFC9D1D9),
                       ),
-                      if (previewable) ...[
-                        const SizedBox(height: 2),
-                        Text(
+                    ),
+                    if (previewable) ...[
+                      const SizedBox(height: 2),
+                      GestureDetector(
+                        onTap: !_selectionMode
+                            ? () {
+                                setState(() {
+                                  if (!_expandedReplyKeys.add(key)) {
+                                    _expandedReplyKeys.remove(key);
+                                  }
+                                });
+                              }
+                            : null,
+                        child: Text(
                           expanded ? 'Show less' : 'Show more',
                           style: const TextStyle(
                             color: _accent,
@@ -6765,9 +6838,9 @@ class _ConsolePageState extends State<ConsolePage> {
                             fontWeight: FontWeight.w700,
                           ),
                         ),
-                      ],
+                      ),
                     ],
-                  ),
+                  ],
                 ),
               ],
               if (!reply.isMine && pr != null) ...[
