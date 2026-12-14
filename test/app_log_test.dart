@@ -39,6 +39,17 @@ void main() {
     expect(text, contains('boom'));
   });
 
+  test('suppresses immediate repeats of the same message', () {
+    AppLog.add('same failure');
+    AppLog.add('same failure');
+    AppLog.add('different failure');
+    AppLog.add('same failure');
+    final matches = AppLog.lines
+        .where((l) => l.endsWith(' same failure'))
+        .length;
+    expect(matches, 1);
+  });
+
   test('clear empties the log', () async {
     AppLog.add('something broke');
     expect(AppLog.lines, isNotEmpty);
