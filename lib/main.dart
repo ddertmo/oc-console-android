@@ -286,11 +286,56 @@ String? detectExplicitBuildRepo(String text) {
 }
 
 class _BuildInfo {
-  const _BuildInfo({required this.status, this.conclusion, this.url});
+  const _BuildInfo({
+    required this.status,
+    this.conclusion,
+    this.url,
+    this.downloadUrl,
+  });
 
   final String status;
   final String? conclusion;
   final String? url;
+
+  /// Direct APK download URL resolved from the PR repo's own latest
+  /// release (see [apkDownloadUrlFromReleases]). Null until the build has
+  /// completed successfully and the release lookup has run.
+  final String? downloadUrl;
+}
+
+/// Picks the installable APK download URL from a GitHub releases-list
+/// payload (`GET /repos/{owner}/{repo}/releases`, newest first). Rolling
+/// releases (tag ending in `-latest`, e.g. Sonora's `apk-latest` or
+/// CivilWatch's `release-latest`) are preferred over versioned ones
+/// wherever they sit in the list, because the rolling asset is the fresh
+/// build a finished task should hand the user. `.sha256` sidecars and
+/// other non-APK assets are skipped. Pure helper (unit-testable); returns
+/// null when no release carries an APK.
+String? apkDownloadUrlFromReleases(dynamic decoded) {
+  if (decoded is! List) return null;
+  String? apkIn(Map release) {
+    final assets = release['assets'];
+    if (assets is! List) return null;
+    for (final asset in assets) {
+      if (asset is! Map) continue;
+      final name = (asset['name'] ?? '').toString();
+      final url = (asset['browser_download_url'] ?? '').toString();
+      if (name.toLowerCase().endsWith('.apk') && url.isNotEmpty) return url;
+    }
+    return null;
+  }
+
+  for (final pass in [true, false]) {
+    for (final release in decoded) {
+      if (release is! Map) continue;
+      final tag = (release['tag_name'] ?? '').toString();
+      final isRolling = tag.endsWith('-latest');
+      if (pass != isRolling) continue;
+      final url = apkIn(release);
+      if (url != null) return url;
+    }
+  }
+  return null;
 }
 
 /// One GitHub Actions workflow run, as shown in the Inbox (the in-app
@@ -6524,10 +6569,38 @@ class _ConsolePageState extends State<ConsolePage> {
             ? runs.whereType<Map>().first
             : null;
         if (chosen != null) {
+          final status = (chosen['status'] ?? '').toString();
+          final conclusion = chosen['conclusion']?.toString();
+          // Once this PR's build has finished successfully, resolve the
+          // download from THIS repo's own latest release. The Menu
+          // tag/APK settings describe one configured repo at a time, so
+          // building the link from them points Sonora/CivilWatch tasks at
+          // the wrong tag/file whenever another repo was configured last.
+          var downloadUrl = _buildByPr[prUrl]?.downloadUrl;
+          if (status == 'completed' &&
+              conclusion == 'success' &&
+              (downloadUrl == null || downloadUrl.isEmpty)) {
+            try {
+              final relRes = await _authedGet(
+                Uri.parse(
+                  'https://api.github.com/repos/${match[1]}/${match[2]}'
+                  '/releases?per_page=10',
+                ),
+              );
+              if (relRes.statusCode == 200) {
+                downloadUrl = apkDownloadUrlFromReleases(
+                  jsonDecode(relRes.body),
+                );
+              }
+            } catch (_) {
+              // Keep the Menu-settings fallback URL for the button.
+            }
+          }
           _buildByPr[prUrl] = _BuildInfo(
-            status: (chosen['status'] ?? '').toString(),
-            conclusion: chosen['conclusion']?.toString(),
+            status: status,
+            conclusion: conclusion,
             url: (chosen['html_url'] ?? '').toString(),
+            downloadUrl: downloadUrl,
           );
         }
       }
@@ -7485,10 +7558,19 @@ class _ConsolePageState extends State<ConsolePage> {
                     )
                   else if (build != null && build.conclusion == 'success')
                     FilledButton.icon(
-                      onPressed: () => _open(_releaseDownloadUrl(pr)),
+                      // Prefer the URL resolved from this PR repo's own
+                      // release; the Menu tag/APK settings are only a
+                      // fallback for repos configured at some other time.
+                      onPressed: () => _open(
+                        (build.downloadUrl?.isNotEmpty ?? false)
+                            ? build.downloadUrl!
+                            : _releaseDownloadUrl(pr),
+                      ),
                       icon: const Icon(Icons.download, size: 18),
                       label: Text(
-                        _apkAsset.trim().isEmpty
+                        (_apkAsset.trim().isEmpty &&
+                                (build.downloadUrl == null ||
+                                    build.downloadUrl!.isEmpty))
                             ? 'Open latest release'
                             : 'Download APK',
                       ),
