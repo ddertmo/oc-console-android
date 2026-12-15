@@ -1396,7 +1396,8 @@ class _ConsolePageState extends State<ConsolePage> {
   // stays gone after a refresh or restart.
   final Set<int> _hiddenIssueNumbers = {};
 
-  // Bulk select/delete of CHAT/TASKS activity cards (local hide only).
+  // Bulk select/delete of CHAT/TASKS activity cards. Deleting a message
+  // permanently deletes its GitHub comment too (except running tasks).
   bool _selectionMode = false;
   // Opt-in: skip the confirmation for run bulk-deletes once the user has
   // ticked "Never show again" on the permanent-delete dialog.
@@ -5489,7 +5490,8 @@ class _ConsolePageState extends State<ConsolePage> {
             'Tip: use the reply box at the bottom of the Inbox to keep the '
             'conversation going in Chat mode, or switch it to Task mode to '
             'run a code change.\n\n'
-            'Delete only hides an item on this phone; GitHub is never changed.',
+            'Deleting a message or run deletes it on GitHub too. '
+            'Tasks that are still running are protected.',
       ),
       (
         Icons.merge_type,
@@ -6031,15 +6033,16 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
                 const SizedBox(height: 6),
                 const Text(
-                  'Deleting activity only hides it in this app on this phone. '
-                  'Tasks, replies, pull requests and builds on GitHub are never changed.',
+                  'Deleting activity permanently deletes those messages '
+                  'from GitHub too — except tasks that are still running. '
+                  'Pull requests and builds on GitHub are not deleted.',
                   style: TextStyle(color: _muted, fontSize: 12.5, height: 1.5),
                 ),
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
                   onPressed: _replies.isEmpty ? null : _clearAllActivity,
                   icon: const Icon(Icons.delete_outline, size: 18),
-                  label: const Text('Clear all activity here'),
+                  label: const Text('Delete all activity from GitHub'),
                 ),
                 const SizedBox(height: 10),
                 OutlinedButton.icon(
@@ -6149,12 +6152,18 @@ class _ConsolePageState extends State<ConsolePage> {
     _showMessage(message);
   }
 
+  /// "Clear" in the Inbox header. Like the trash and bulk Delete actions,
+  /// this permanently deletes the visible finished messages from GitHub —
+  /// deleted on the app means deleted on GitHub — except anything belonging
+  /// to a still-running task, which stays. Pull requests, builds and runs
+  /// on GitHub are not touched; only the chat/task messages themselves.
+  /// Messages GitHub refuses (e.g. a 403 permission error) stay on screen
+  /// with the real reason, selected for a one-tap retry.
   Future<void> _clearAllActivity() async {
     if (_replies.isEmpty) return;
-    // Running tasks are protected everywhere: "Clear all" (a here-only
-    // cleanup) leaves the running ack and its task message on screen.
-    // Identified by selection key so a background poll rebuilding the list
-    // during the dialog cannot sneak a running task past the protection.
+    // Running tasks are protected everywhere. Identified by selection key
+    // so a background poll rebuilding the list during the dialog cannot
+    // sneak a running task past the protection.
     final protectedKeys = _replies
         .where(_replyIsRunning)
         .map((r) => replySelectionKey(r.id, r.url))
@@ -6163,14 +6172,14 @@ class _ConsolePageState extends State<ConsolePage> {
       context: context,
       builder: (dialogContext) => AlertDialog(
         backgroundColor: const Color(0xFF0E1319),
-        title: const Text('Clear all activity here?'),
+        title: const Text('Delete all activity from GitHub?'),
         content: Text(
-          'This only hides your finished task history in this app on this '
-          'phone.${protectedKeys.isEmpty ? '' : '\n\nTasks that are still '
+          'This permanently deletes your finished chats and tasks from '
+          'GitHub — not just from this phone. It cannot be undone.'
+          '${protectedKeys.isEmpty ? '' : '\n\nTasks that are still '
           'running stay.'}\n\n'
-          'Everything on GitHub — tasks, replies, pull requests and '
-          'builds — stays exactly as it is. To delete messages on GitHub, '
-          'select them and tap Delete.',
+          'Pull requests, builds and workflow runs on GitHub are NOT '
+          'deleted — only the messages themselves.',
           style: TextStyle(color: _muted, fontSize: 13, height: 1.5),
         ),
         actions: [
@@ -6179,38 +6188,109 @@ class _ConsolePageState extends State<ConsolePage> {
             child: const Text('Cancel'),
           ),
           FilledButton(
+            style: FilledButton.styleFrom(backgroundColor: _red),
             onPressed: () => Navigator.of(dialogContext).pop(true),
-            child: const Text('Clear here'),
+            child: const Text('Delete permanently'),
           ),
         ],
       ),
     );
     if (ok != true || !mounted) return;
-    for (final reply in _replies) {
-      if (reply.id != 0 &&
-          !protectedKeys.contains(replySelectionKey(reply.id, reply.url))) {
-        _hiddenIds.add(reply.id);
+    _setStatus('Deleting…');
+
+    // Re-snapshot after the dialog: a poll can run while it is open. Keep
+    // running-task messages protected; drop anything no longer listed.
+    final targets = _replies
+        .where(
+          (r) => !protectedKeys.contains(replySelectionKey(r.id, r.url)),
+        )
+        .toList(growable: false);
+    final localOnly = targets.where((r) => r.id == 0).toList(growable: false);
+    final commentIds = targets
+        .where((r) => r.id != 0)
+        .map((r) => r.id)
+        .toList(growable: false);
+
+    var deletedCount = 0;
+    final failedKeys = <String>{};
+    String? failureMessage;
+    if (commentIds.isNotEmpty) {
+      final result = await deleteItemsPermanently<int>(commentIds, (id) async {
+        final res = await _deleteCommentFromGitHub(id);
+        return (
+          statusCode: res.statusCode,
+          errorMessage: isRunDeleteSuccess(res.statusCode)
+              ? ''
+              : _errorMessage(res),
+        );
+      });
+      failureMessage = result.firstFailureMessage;
+      deletedCount = result.deleted.length;
+      final deletedIds = result.deleted.toSet();
+      final failedIds = result.failed.toSet();
+      for (final reply in targets) {
+        if (deletedIds.contains(reply.id)) {
+          // Deleted on GitHub: also hide locally so a poll racing the
+          // deletion cannot resurrect the card. Persisted below whether
+          // or not this screen is still mounted, like bulk delete.
+          if (reply.id != 0) _hiddenIds.add(reply.id);
+        } else if (failedIds.contains(reply.id)) {
+          failedKeys.add(replySelectionKey(reply.id, reply.url));
+        }
       }
+      if (deletedIds.isNotEmpty) await _persistHiddenIds();
     }
-    // Clear the list immediately; persist afterwards so the UI never waits.
+
+    final removedKeys = <String>{
+      for (final reply in targets)
+        if (!failedKeys.contains(replySelectionKey(reply.id, reply.url)))
+          replySelectionKey(reply.id, reply.url),
+    };
     if (!mounted) return;
+    final stayKeys = {...protectedKeys, ...failedKeys};
     setState(() {
       _replies.removeWhere(
-        (r) => !protectedKeys.contains(replySelectionKey(r.id, r.url)),
+        (r) => removedKeys.contains(replySelectionKey(r.id, r.url)),
       );
+      for (final key in removedKeys) {
+        _replyItemKeys.remove(key);
+        _expandedReplyKeys.remove(key);
+      }
       _selectedReplyKeys
         ..clear()
-        ..addAll(protectedKeys);
-      _replyItemKeys.removeWhere((key, _) => !protectedKeys.contains(key));
-      _expandedReplyKeys.removeWhere((key) => !protectedKeys.contains(key));
-      _selectionMode = protectedKeys.isNotEmpty;
+        ..addAll(stayKeys);
+      _selectionMode = stayKeys.isNotEmpty;
     });
-    await _persistHiddenIds();
-    _setStatus(
-      protectedKeys.isEmpty
-          ? 'Cleared here. GitHub history is untouched.'
-          : 'Cleared here. Running task stayed. GitHub history is untouched.',
-    );
+
+    final sentences = <String>[];
+    if (deletedCount > 0) {
+      sentences.add(
+        'Deleted $deletedCount '
+        '${deletedCount == 1 ? 'message' : 'messages'} from GitHub.',
+      );
+    }
+    if (localOnly.isNotEmpty) {
+      sentences.add('Removed ${localOnly.length} here (no GitHub copy).');
+    }
+    if (failedKeys.isNotEmpty) {
+      final reason = (failureMessage == null || failureMessage!.isEmpty)
+          ? ''
+          : ' ($failureMessage)';
+      sentences.add(
+        'Could not delete ${failedKeys.length} '
+        '${failedKeys.length == 1 ? 'message' : 'messages'} from '
+        'GitHub$reason. They are still here.',
+      );
+    }
+    if (protectedKeys.isNotEmpty) {
+      sentences.add('Running task stayed.');
+    }
+    final message = sentences.isEmpty
+        ? 'Nothing deleted.'
+        : sentences.join(' ');
+    final error = failedKeys.isNotEmpty;
+    _setStatus(message, error: error);
+    _showMessage(message, error: error);
   }
 
   /// Leaves bulk-selection mode and forgets every selected card.
