@@ -86,13 +86,26 @@ jobs:
             echo "::warning::No KEYSTORE_BASE64 secret; falling back to debug signing"
           fi
 
+      # The in-app updater compares this build number against the installed
+      # app's and only offers an update when the published one is higher.
+      # Some installs carry a build number in the thousands (2055) from an
+      # earlier/different build line, while this workflow's run number is
+      # only in the tens — publishing the raw run number would make those
+      # installs "up to date" forever. The fixed offset keeps every future
+      # published build above them while staying monotonic (the run number
+      # only ever increases). The SAME computed number is used for the
+      # APK build below and for version.json's version_code.
+      - name: Compute build number
+        id: buildnumber
+        run: echo "number=$((100000 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
+
       # arm64-only split APK: roughly half the size of the universal APK.
-      # --build-number (the workflow run number) is the in-app updater's
-      # version code; --build-name comes from pubspec.yaml (1.1.0).
+      # --build-number is the in-app updater's version code (see above);
+      # --build-name comes from pubspec.yaml (1.1.0).
       - name: Build release APK (arm64)
         run: |
           flutter build apk --release --split-per-abi \
-            --build-number=${{ github.run_number }}
+            --build-number=${{ steps.buildnumber.outputs.number }}
 
       - name: APK info and version file
         run: |
@@ -104,7 +117,7 @@ jobs:
           SIZE=$(stat -c%s OC-Console.apk)
           NAME=$(grep '^version:' pubspec.yaml | sed -E 's/.*:[[:space:]]*([^+]+).*/\1/' | tr -d ' \r')
           printf '{"version_name":"%s","version_code":%s,"apk":"OC-Console.apk","abi":"arm64-v8a","sha256":"%s","size":%s}\n' \
-            "$NAME" "${{ github.run_number }}" "$SHA" "$SIZE" > version.json
+            "$NAME" "${{ steps.buildnumber.outputs.number }}" "$SHA" "$SIZE" > version.json
           cat version.json
 
       - name: Upload APK artifact
