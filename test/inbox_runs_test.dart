@@ -78,6 +78,26 @@ void main() {
       expect(workflowStateLabel(run.status, run.conclusion), 'Success');
     });
 
+    test('a skipped sibling run is neither success nor failure', () {
+      // Every console comment triggers both workflows; for a task the chat
+      // workflow completes as skipped. It must not read as "Failed".
+      final run = parseWorkflowRun({
+        'id': 49465501933,
+        'name': 'OC Chat',
+        'display_title': 'Sonora',
+        'status': 'completed',
+        'conclusion': 'skipped',
+        'head_branch': 'main',
+        'created_at': '2026-12-15T04:45:06Z',
+      }, 'ddertmo/opencode-console');
+
+      expect(run, isNotNull);
+      expect(run!.isSkipped, isTrue);
+      expect(run.isFailure, isFalse);
+      expect(run.isSuccess, isFalse);
+      expect(workflowStateLabel(run.status, run.conclusion), 'Skipped');
+    });
+
     test('rejects unusable entries', () {
       expect(parseWorkflowRun(null, 'ddertmo/sonora'), isNull);
       expect(parseWorkflowRun('nope', 'ddertmo/sonora'), isNull);
@@ -88,6 +108,12 @@ void main() {
   group('workflowStateLabel', () {
     test('unknown status stays unknown', () {
       expect(workflowStateLabel('', null), 'Unknown');
+    });
+
+    test('skipped is labelled Skipped, not Failed', () {
+      expect(workflowStateLabel('completed', 'skipped'), 'Skipped');
+      expect(workflowStateLabel('completed', 'failure'), 'Failed');
+      expect(workflowStateLabel('completed', 'cancelled'), 'Failed');
     });
   });
 
@@ -335,6 +361,35 @@ void main() {
       expect(matches(run(sonora, failed: true)), isTrue);
       expect(matches(run(console, failed: true)), isTrue);
       expect(matches(run(sonora)), isFalse);
+    });
+
+    test('Failed filter excludes skipped sibling runs', () {
+      final skipped = _runWithStatus(
+        console,
+        status: 'completed',
+        conclusion: 'skipped',
+      );
+      expect(skipped.isFailure, isFalse);
+      expect(
+        workflowRunMatchesFilter(
+          skipped,
+          chatNumber: null,
+          chatTitle: '',
+          consoleSlug: console,
+          statusFilter: 'failed',
+        ),
+        isFalse,
+      );
+      expect(
+        workflowRunMatchesFilter(
+          skipped,
+          chatNumber: null,
+          chatTitle: '',
+          consoleSlug: console,
+          statusFilter: 'all',
+        ),
+        isTrue,
+      );
     });
 
     test('a non-failed status keeps every run of the selected chat', () {

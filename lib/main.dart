@@ -320,7 +320,16 @@ class WorkflowRunInfo {
 
   bool get isCompleted => status == 'completed';
   bool get isSuccess => isCompleted && conclusion == 'success';
-  bool get isFailure => isCompleted && conclusion != 'success';
+  /// A skipped run did nothing on purpose: in the console repo every
+  /// comment triggers both the chat and the task workflows, and the sibling
+  /// one (e.g. OC Chat for a task comment) completes as "skipped" while the
+  /// real one runs. GitHub still records that run, so without this check
+  /// every message appears twice — once running/success, once mislabelled
+  /// "Failed". Skipped runs are neither success nor failure and are hidden
+  /// from the Inbox list.
+  bool get isSkipped => isCompleted && conclusion == 'skipped';
+  bool get isFailure =>
+      isCompleted && conclusion != 'success' && !isSkipped;
   bool get isRunning => status.isNotEmpty && !isCompleted;
 
   /// Stable identity of a run across repos: `<repoSlug>#<runId>`.
@@ -347,10 +356,11 @@ List<String> selectionKeysBetween(List<String> ordered, String a, String b) {
 }
 
 /// Keys of workflow runs that can be picked for bulk permanent deletion:
-/// completed (success **and** failure/cancelled), not bookmarked and not
-/// already deleted. Running runs are left alone so a half-finished build
-/// can't disappear. [bookmarkedKeys] and [deletedKeys] are checked again at
-/// delete time too.
+/// completed (success **and** failure/cancelled), not bookmarked, not
+/// already deleted and not skipped (a skipped sibling workflow did nothing
+/// and is hidden from the list anyway). Running runs are left alone so a
+/// half-finished build can't disappear. [bookmarkedKeys] and [deletedKeys]
+/// are checked again at delete time too.
 List<String> selectableRunKeys(
   Iterable<WorkflowRunInfo> runs,
   Iterable<String> bookmarkedKeys, {
@@ -359,6 +369,7 @@ List<String> selectableRunKeys(
     .where(
       (r) =>
           r.isCompleted &&
+          !r.isSkipped &&
           !bookmarkedKeys.contains(r.key) &&
           !deletedKeys.contains(r.key),
     )
@@ -531,6 +542,7 @@ WorkflowRunInfo? workflowRunFromBookmarkJson(dynamic item) {
 String workflowStateLabel(String status, String? conclusion) {
   if (status.isEmpty) return 'Unknown';
   if (status != 'completed') return 'Running';
+  if (conclusion == 'skipped') return 'Skipped';
   return conclusion == 'success' ? 'Success' : 'Failed';
 }
 
@@ -3092,11 +3104,13 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Color _statusColor(String status, String? conclusion) {
     if (status != 'completed') return _amber;
+    if (conclusion == 'skipped') return _muted;
     return conclusion == 'success' ? _accent : _red;
   }
 
   IconData _statusIcon(String status, String? conclusion) {
     if (status != 'completed') return Icons.hourglass_top;
+    if (conclusion == 'skipped') return Icons.skip_next_outlined;
     return conclusion == 'success'
         ? Icons.check_circle_outline
         : Icons.error_outline;
@@ -6085,6 +6099,9 @@ class _ConsolePageState extends State<ConsolePage> {
       _runs
           .where((r) => !_bookmarkedRuns.containsKey(r.key))
           .where((r) => !_deletedRunKeys.contains(r.key))
+          // Skipped sibling workflows (chat vs task) are not real attempts:
+          // showing them made every message appear twice, once "Failed".
+          .where((r) => !r.isSkipped)
           .where(matchesFilters),
       newFirst: _inboxSort == 'new',
       seenAt: _sessionSeenAt,
