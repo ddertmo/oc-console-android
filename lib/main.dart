@@ -578,6 +578,77 @@ bool workflowRunMatchesFilter(
   return true;
 }
 
+/// Whether an Inbox item arrived after the user's last visit and should show
+/// a "New" badge. A null watermark (first ever launch) means nothing is new,
+/// so a fresh install never shows bogus badges on old items.
+bool isInboxItemNew(DateTime? created, DateTime? seenAt) {
+  if (created == null || seenAt == null) return false;
+  return created.isAfter(seenAt);
+}
+
+/// Sorts workflow runs for the Inbox without mutating [runs].
+///
+/// In 'New' mode the current chat's runs are pinned first, then unread runs,
+/// then everything else newest-first. In 'All' mode it is plain newest-first.
+/// Null dates always sink to the bottom; equal dates break by id descending so
+/// the order is stable across refreshes (list, Select-All and range-select all
+/// share this one order).
+List<WorkflowRunInfo> sortWorkflowRunsForInbox(
+  Iterable<WorkflowRunInfo> runs, {
+  required bool newFirst,
+  DateTime? seenAt,
+  int? currentChatNumber,
+  String currentChatTitle = '',
+  String consoleSlug = '',
+}) {
+  final sorted = runs.toList();
+  int priority(WorkflowRunInfo run) {
+    if (!newFirst) return 0;
+    if (currentChatNumber != null &&
+        workflowRunMatchesChat(
+          run,
+          currentChatNumber,
+          currentChatTitle,
+          consoleSlug,
+        )) {
+      return 2;
+    }
+    if (isInboxItemNew(run.createdAt, seenAt)) return 1;
+    return 0;
+  }
+
+  sorted.sort((a, b) {
+    final pa = priority(a);
+    final pb = priority(b);
+    if (pa != pb) return pb.compareTo(pa);
+    final ca = a.createdAt;
+    final cb = b.createdAt;
+    if (ca == null && cb == null) return b.id.compareTo(a.id);
+    if (ca == null) return 1;
+    if (cb == null) return -1;
+    final byDate = cb.compareTo(ca);
+    return byDate != 0 ? byDate : b.id.compareTo(a.id);
+  });
+  return sorted;
+}
+
+/// Why a run cannot be deleted from this app, or null when it can. Shared by
+/// the per-row trash and the detail-sheet delete so both explain refusals
+/// instead of silently doing nothing.
+String? runDeleteBlockReason(
+  WorkflowRunInfo run,
+  Iterable<String> bookmarkedKeys,
+) {
+  if (bookmarkedKeys.contains(run.key)) {
+    return 'This run is bookmarked, so it cannot be deleted. '
+        'Remove the bookmark first if you really want it gone.';
+  }
+  if (!run.isCompleted) {
+    return 'This run is still running. Wait for it to finish before deleting it.';
+  }
+  return null;
+}
+
 /// `https://github.com/owner/repo/actions/runs/123` -> (slug, 123).
 /// Lets reply cards open run details in-app instead of the browser.
 ({String slug, int id})? parseWorkflowRunUrl(String url) {
@@ -1112,6 +1183,15 @@ class _ConsolePageState extends State<ConsolePage> {
   // from _issueNumber so filtering never disturbs the reply thread.
   int? _runChatFilter;
 
+  // Inbox sorting. 'new' pins the current chat + unread items to the top;
+  // 'all' is plain newest-first. The seen watermark is snapshotted on each
+  // Inbox visit so "New" badges stay stable while you look and clear on
+  // re-entry. Background polling never touches either value.
+  String _inboxSort = 'new';
+  DateTime? _persistedSeenAt;
+  DateTime? _sessionSeenAt;
+  final ScrollController _inboxScrollController = ScrollController();
+
   String _accessToken = '';
   String? _refreshToken;
   DateTime? _accessExpiresAt;
@@ -1192,6 +1272,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _assetController.dispose();
     _buildOwner.dispose();
     _buildRepo.dispose();
+    _inboxScrollController.dispose();
     super.dispose();
   }
 
@@ -1215,6 +1296,11 @@ class _ConsolePageState extends State<ConsolePage> {
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
     _skipBulkDeleteConfirm = prefs.getBool('skip_bulk_delete_confirm') ?? false;
+    _inboxSort = prefs.getString('inbox_sort') ?? 'new';
+    final inboxSeenText = prefs.getString('inbox_seen_at');
+    _persistedSeenAt = inboxSeenText == null
+        ? null
+        : DateTime.tryParse(inboxSeenText);
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
     _hiddenIds.addAll(
@@ -1910,6 +1996,86 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Enters the Inbox. The watermark from the *previous* visit becomes this
+  /// visit's snapshot (so badges/order stay put while the user is looking),
+  /// then "now" is persisted for the next visit. Background polling while on
+  /// another tab never calls this, so it cannot mark items seen prematurely.
+  void _snapshotInboxVisit() {
+    _sessionSeenAt = _persistedSeenAt;
+    _persistedSeenAt = DateTime.now();
+    unawaited(_persistInboxSeen());
+  }
+
+  void _goToInbox() {
+    if (_tab == 1) {
+      // Re-tapping the Inbox tab just jumps to the top; don't re-snapshot the
+      // watermark, which would clear unread badges mid-visit.
+      if (_inboxScrollController.hasClients) {
+        _inboxScrollController.animateTo(
+          0,
+          duration: const Duration(milliseconds: 300),
+          curve: Curves.easeOut,
+        );
+      }
+      return;
+    }
+    _snapshotInboxVisit();
+    setState(() {
+      _tab = 1;
+      _clearStaleErrorStatus();
+    });
+  }
+
+  Future<void> _persistInboxSeen() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      if (_persistedSeenAt != null) {
+        await prefs.setString(
+          'inbox_seen_at',
+          _persistedSeenAt!.toIso8601String(),
+        );
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _persistInboxSort() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('inbox_sort', _inboxSort);
+    } catch (_) {}
+  }
+
+  /// Changes the Inbox sort. Tapping "New" also jumps the list back to the
+  /// top so the freshly-pinned items are immediately visible; "All" does not.
+  void _setInboxSort(String value) {
+    setState(() => _inboxSort = value);
+    unawaited(_persistInboxSort());
+    if (value == 'new' && _inboxScrollController.hasClients) {
+      _inboxScrollController.animateTo(
+        0,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      );
+    }
+  }
+
+  /// Small badge shown on items that arrived since the last Inbox visit.
+  Widget _newBadge() => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
+    decoration: BoxDecoration(
+      color: _accent.withValues(alpha: 0.18),
+      borderRadius: BorderRadius.circular(999),
+    ),
+    child: const Text(
+      'New',
+      style: TextStyle(
+        color: _accent,
+        fontSize: 10,
+        fontWeight: FontWeight.w800,
+      ),
+    ),
+  );
+
   Future<void> _open(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null) return;
@@ -2289,6 +2455,7 @@ class _ConsolePageState extends State<ConsolePage> {
           _issueOptions.insert(0, (number: number, title: chatName));
         }
         _replies.clear();
+        _snapshotInboxVisit();
         _tab = 1;
       });
       await _persistHiddenIssueNumbers();
@@ -2424,6 +2591,7 @@ class _ConsolePageState extends State<ConsolePage> {
       setState(() {
         _task.clear();
         _images.clear();
+        _snapshotInboxVisit();
         _tab = 1; // jump to Inbox to watch it progress
       });
 
@@ -2922,12 +3090,10 @@ class _ConsolePageState extends State<ConsolePage> {
   /// Bookmarked runs are refused. On success (or if GitHub says the run is
   /// already gone) the card is removed here too and stays removed.
   Future<void> _deleteRun(WorkflowRunInfo run) async {
-    if (_bookmarkedRuns.containsKey(run.key)) {
-      _setStatus(
-        'This run is bookmarked, so it cannot be deleted. '
-        'Remove the bookmark first if you really want it gone.',
-        error: true,
-      );
+    final blocked = runDeleteBlockReason(run, _bookmarkedRuns.keys);
+    if (blocked != null) {
+      _setStatus(blocked, error: true);
+      _showMessage(blocked, error: true);
       return;
     }
     final ok = await showDialog<bool>(
@@ -2968,20 +3134,22 @@ class _ConsolePageState extends State<ConsolePage> {
           _runs.removeWhere((r) => r.key == run.key);
           _bookmarkedRuns.remove(run.key);
         });
-        _setStatus(
-          res.statusCode == 204
-              ? 'Run deleted from GitHub.'
-              : 'Run was already gone on GitHub — removed here.',
-        );
+        final message = res.statusCode == 204
+            ? 'Run deleted from GitHub.'
+            : 'Run was already gone on GitHub — removed here.';
+        _setStatus(message);
+        _showMessage(message);
       } else {
-        _setStatus(
-          'Could not delete the run (${res.statusCode}): '
-          '${_errorMessage(res)}',
-          error: true,
-        );
+        final message =
+            'Could not delete the run (${res.statusCode}): '
+            '${_errorMessage(res)}';
+        _setStatus(message, error: true);
+        _showMessage(message, error: true);
       }
     } catch (e) {
-      _setStatus('Could not delete the run: $e', error: true);
+      final message = 'Could not delete the run: $e';
+      _setStatus(message, error: true);
+      _showMessage(message, error: true);
     }
   }
 
@@ -3518,29 +3686,56 @@ class _ConsolePageState extends State<ConsolePage> {
           ],
         ),
       ),
-      bottomNavigationBar: NavigationBar(
-        selectedIndex: _tab,
-        onDestinationSelected: (index) => setState(() {
-          _tab = index;
-          _clearStaleErrorStatus();
-        }),
-        destinations: [
-          const NavigationDestination(
-            icon: Icon(Icons.edit_note),
-            label: 'Task',
-          ),
-          NavigationDestination(
-            icon: Badge(
-              isLabelVisible: hasWorking,
-              child: const Icon(Icons.inbox_outlined),
+      bottomNavigationBar: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          // Sticky bulk bar: living outside the scrollable Inbox ListView
+          // means it is always on screen the moment a row is long-pressed,
+          // even mid-list, so "ticked but no Delete" can't happen again.
+          if (_tab == 1 && _selectionMode)
+            Builder(
+              builder: (context) {
+                final candidates = _selectionCandidates();
+                return _buildSelectionBar(
+                  candidates.replyKeys,
+                  candidates.runKeys,
+                );
+              },
             ),
-            label: 'Inbox',
+          NavigationBar(
+            selectedIndex: _tab,
+            onDestinationSelected: (index) {
+              if (index == 1) {
+                _goToInbox();
+              } else {
+                setState(() {
+                  _tab = index;
+                  _clearStaleErrorStatus();
+                });
+              }
+            },
+            destinations: [
+              const NavigationDestination(
+                icon: Icon(Icons.edit_note),
+                label: 'Task',
+              ),
+              NavigationDestination(
+                icon: Badge(
+                  isLabelVisible: hasWorking,
+                  child: const Icon(Icons.inbox_outlined),
+                ),
+                label: 'Inbox',
+              ),
+              const NavigationDestination(
+                icon: Icon(Icons.person_outline),
+                label: 'Profile',
+              ),
+              const NavigationDestination(
+                icon: Icon(Icons.menu),
+                label: 'Menu',
+              ),
+            ],
           ),
-          const NavigationDestination(
-            icon: Icon(Icons.person_outline),
-            label: 'Profile',
-          ),
-          const NavigationDestination(icon: Icon(Icons.menu), label: 'Menu'),
         ],
       ),
     );
@@ -3555,7 +3750,7 @@ class _ConsolePageState extends State<ConsolePage> {
       padding: const EdgeInsets.only(top: 14),
       child: InkWell(
         borderRadius: BorderRadius.circular(14),
-        onTap: () => setState(() => _tab = 1),
+        onTap: _goToInbox,
         child: Container(
           padding: const EdgeInsets.all(14),
           decoration: BoxDecoration(
@@ -5420,7 +5615,7 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                     const SizedBox(width: 10),
                     OutlinedButton.icon(
-                      onPressed: () => setState(() => _tab = 1),
+                      onPressed: _goToInbox,
                       icon: const Icon(Icons.inbox_outlined, size: 17),
                       label: const Text('Inbox'),
                     ),
@@ -5580,7 +5775,7 @@ class _ConsolePageState extends State<ConsolePage> {
   ) {
     final count = _selectedReplyKeys.length + _selectedRunKeys.length;
     return Container(
-      margin: const EdgeInsets.only(bottom: 10),
+      margin: const EdgeInsets.fromLTRB(12, 6, 12, 2),
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
       decoration: BoxDecoration(
         color: _card,
@@ -5643,12 +5838,30 @@ class _ConsolePageState extends State<ConsolePage> {
 
   /// Same filters as the reply list, shared with the selection bar so
   /// Select All never picks cards that aren't on screen.
-  List<_Reply> _filteredReplies() => _replies.where((r) {
-    if (_statusFilter == 'chat') return r.isChat;
-    if (_statusFilter == 'task') return !r.isChat;
-    if (_statusFilter == 'failed') return r.isFailed;
-    return true;
-  }).toList();
+  List<_Reply> _filteredReplies() {
+    final list = _replies.where((r) {
+      if (_statusFilter == 'chat') return r.isChat;
+      if (_statusFilter == 'task') return !r.isChat;
+      if (_statusFilter == 'failed') return r.isFailed;
+      return true;
+    }).toList();
+    if (_inboxSort == 'new') {
+      // Single chat thread, so the "current chat" pin is a no-op here: just
+      // float unread replies to the top, then keep them newest-first.
+      list.sort((a, b) {
+        final an = isInboxItemNew(a.created, _sessionSeenAt) ? 1 : 0;
+        final bn = isInboxItemNew(b.created, _sessionSeenAt) ? 1 : 0;
+        if (an != bn) return bn.compareTo(an);
+        final ca = a.created;
+        final cb = b.created;
+        if (ca == null && cb == null) return 0;
+        if (ca == null) return 1;
+        if (cb == null) return -1;
+        return cb.compareTo(ca);
+      });
+    }
+    return list;
+  }
 
   /// Keys offered to the selection bar for the current filters. Runs use the
   /// same 15-card cap as the list, and bookmarked/running/deleted runs are
@@ -5708,11 +5921,17 @@ class _ConsolePageState extends State<ConsolePage> {
               a.createdAt ?? DateTime(2000),
             ),
           );
-    final filtered = _runs
-        .where((r) => !_bookmarkedRuns.containsKey(r.key))
-        .where((r) => !_deletedRunKeys.contains(r.key))
-        .where(matchesFilters)
-        .toList();
+    final filtered = sortWorkflowRunsForInbox(
+      _runs
+          .where((r) => !_bookmarkedRuns.containsKey(r.key))
+          .where((r) => !_deletedRunKeys.contains(r.key))
+          .where(matchesFilters),
+      newFirst: _inboxSort == 'new',
+      seenAt: _sessionSeenAt,
+      currentChatNumber: _issueNumber,
+      currentChatTitle: chatTitleFor(_issueNumber),
+      consoleSlug: _slug,
+    );
     return (bookmarked: bookmarked, filtered: filtered);
   }
 
@@ -5728,7 +5947,10 @@ class _ConsolePageState extends State<ConsolePage> {
       replyCount: selectedReplies.length,
       runCount: selectedRunKeys.length,
     );
-    if (selectedReplies.isEmpty && selectedRunKeys.isEmpty) return;
+    if (selectedReplies.isEmpty && selectedRunKeys.isEmpty) {
+      _showMessage('Nothing is selected to delete.', error: true);
+      return;
+    }
     final hasRuns = selectedRunKeys.isNotEmpty;
     var confirmed = true;
     if (shouldConfirmBulkDelete(
@@ -5797,6 +6019,7 @@ class _ConsolePageState extends State<ConsolePage> {
       }
     }
     if (!confirmed || !mounted) return;
+    _setStatus('Deleting…');
 
     // Re-snapshot after the dialog: a poll can run while it is open. Keep
     // bookmarked/running/already-deleted runs protected and drop keys with no
@@ -5869,24 +6092,35 @@ class _ConsolePageState extends State<ConsolePage> {
       });
       final runWord = deletedCount == 1 ? 'run' : 'runs';
       final failWord = failedRunKeys.length == 1 ? 'run' : 'runs';
+      late final String message;
+      var error = false;
       if (hasFailures) {
-        _setStatus(
-          deletedCount == 0
-              ? 'Could not delete ${failedRunKeys.length} $failWord from '
-                    'GitHub. They are still here.'
-              : 'Deleted $deletedCount $runWord from GitHub. '
-                    '${failedRunKeys.length} could not be deleted and are still '
-                    'here.',
-          error: true,
-        );
+        error = true;
+        message = deletedCount == 0
+            ? 'Could not delete ${failedRunKeys.length} $failWord from '
+                  'GitHub. They are still here.'
+            : 'Deleted $deletedCount $runWord from GitHub. '
+                  '${failedRunKeys.length} could not be deleted and are still '
+                  'here.';
       } else if (deletedCount > 0) {
         final hidden = repliesToHide.isEmpty
             ? ''
             : ' Removed ${repliesToHide.length} here.';
-        _setStatus('Deleted $deletedCount $runWord from GitHub.$hidden');
+        message = 'Deleted $deletedCount $runWord from GitHub.$hidden';
       } else if (repliesToHide.isNotEmpty) {
-        _setStatus('Removed ${repliesToHide.length} here.');
+        message = 'Removed ${repliesToHide.length} here.';
+      } else {
+        // Everything that was selected turned out to be protected (bookmarked),
+        // still running, or already gone — never end in silence.
+        error = true;
+        message =
+            'Nothing deleted — runs are bookmarked, still running, or already '
+            'gone.';
       }
+      _setStatus(message, error: error);
+      // The banner is at the very top of the list; a SnackBar is seen even
+      // when the user is scrolled down with rows ticked.
+      _showMessage(message, error: error);
     }
   }
 
@@ -6031,6 +6265,7 @@ class _ConsolePageState extends State<ConsolePage> {
     return RefreshIndicator(
       onRefresh: () => _refreshInbox(manual: true),
       child: ListView(
+        controller: _inboxScrollController,
         physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(16, 18, 16, 32),
         children: [
@@ -6120,23 +6355,38 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
             ],
           ),
+          const SizedBox(height: 6),
+          Row(
+            children: [
+              Text(
+                'Sort:',
+                style: TextStyle(
+                  color: _muted,
+                  fontSize: 12.5,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('New'),
+                tooltip: 'Current chat and unread items first',
+                selected: _inboxSort == 'new',
+                onSelected: (_) => _setInboxSort('new'),
+              ),
+              const SizedBox(width: 8),
+              ChoiceChip(
+                label: const Text('All'),
+                tooltip: 'Everything, newest first',
+                selected: _inboxSort == 'all',
+                onSelected: (_) => _setInboxSort('all'),
+              ),
+            ],
+          ),
           const SizedBox(height: 10),
           _buildChatSwitcher(),
           if (_taskMode == 'chat' &&
               (_statusFilter == 'all' || _statusFilter == 'chat'))
             _buildChatLivePreview(),
-          // One selection bar for the whole inbox, above both sections, so
-          // it also shows when only workflow runs are on screen.
-          if (_selectionMode)
-            Builder(
-              builder: (context) {
-                final candidates = _selectionCandidates();
-                return _buildSelectionBar(
-                  candidates.replyKeys,
-                  candidates.runKeys,
-                );
-              },
-            ),
           if (_statusFilter == 'all' ||
               _statusFilter == 'runs' ||
               _statusFilter == 'failed') ...[
@@ -6464,6 +6714,12 @@ class _ConsolePageState extends State<ConsolePage> {
                             height: 1.4,
                           ),
                         ),
+                        if (_inboxSort == 'new' &&
+                            isInboxItemNew(run.createdAt, _sessionSeenAt))
+                          Padding(
+                            padding: const EdgeInsets.only(top: 3),
+                            child: _newBadge(),
+                          ),
                         const SizedBox(height: 3),
                         Text(
                           '${run.repoSlug} · ${run.branch.isEmpty ? 'run #${run.id}' : run.branch} · ${_ago(run.createdAt)}',
@@ -6484,35 +6740,57 @@ class _ConsolePageState extends State<ConsolePage> {
                     ),
                   ),
                   if (bookmarked)
-                    const Padding(
-                      padding: EdgeInsets.only(top: 2),
-                      child: Icon(Icons.bookmark, color: _accent, size: 18),
+                    // Tappable, never silent: explain why deletion is blocked.
+                    SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: IconButton(
+                        tooltip: 'Bookmarked — protected from deletion',
+                        onPressed: () {
+                          final reason =
+                              runDeleteBlockReason(run, _bookmarkedRuns.keys) ??
+                              'Bookmarked — protected from deletion.';
+                          _setStatus(reason, error: true);
+                          _showMessage(reason, error: true);
+                        },
+                        icon: const Icon(
+                          Icons.bookmark,
+                          color: _accent,
+                          size: 20,
+                        ),
+                      ),
                     )
                   else if (!_selectionMode) ...[
-                    IconButton(
-                      tooltip: 'Bookmark (protects from deletion)',
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(),
-                      onPressed: () => _toggleRunBookmark(run),
-                      icon: const Icon(
-                        Icons.bookmark_border,
-                        color: _muted,
-                        size: 19,
+                    SizedBox(
+                      width: 44,
+                      height: 44,
+                      child: IconButton(
+                        tooltip: 'Bookmark (protects from deletion)',
+                        onPressed: () => _toggleRunBookmark(run),
+                        icon: const Icon(
+                          Icons.bookmark_border,
+                          color: _muted,
+                          size: 20,
+                        ),
                       ),
                     ),
-                    IconButton(
-                      tooltip: 'Delete run from GitHub',
-                      visualDensity: VisualDensity.compact,
-                      padding: EdgeInsets.zero,
-                      constraints: const BoxConstraints(),
-                      onPressed: () => _deleteRun(run),
-                      icon: const Icon(
-                        Icons.delete_outline,
-                        color: _red,
-                        size: 19,
+                    // Running runs can't be deleted; don't offer a trash that
+                    // would silently do nothing. [_deleteRun] still guards the
+                    // detail-sheet path for them.
+                    if (run.isCompleted)
+                      SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: IconButton(
+                          tooltip: 'Delete run from GitHub',
+                          onPressed: () => _deleteRun(run),
+                          icon: const Icon(
+                            Icons.delete_outline,
+                            color: _red,
+                            size: 20,
+                          ),
+                        ),
                       ),
-                    ),
                   ],
                   const Icon(Icons.chevron_right, color: _muted, size: 18),
                 ],
@@ -6777,6 +7055,12 @@ class _ConsolePageState extends State<ConsolePage> {
                         fontWeight: FontWeight.w700,
                       ),
                     ),
+                    if (_inboxSort == 'new' &&
+                        isInboxItemNew(reply.created, _sessionSeenAt))
+                      Padding(
+                        padding: const EdgeInsets.only(left: 6),
+                        child: _newBadge(),
+                      ),
                     const Spacer(),
                     Text(
                       _ago(reply.created),
@@ -7046,7 +7330,7 @@ class _ConsolePageState extends State<ConsolePage> {
           runSpacing: 8,
           children: [
             TextButton.icon(
-              onPressed: () => setState(() => _tab = 1),
+              onPressed: _goToInbox,
               icon: const Icon(Icons.inbox_outlined, size: 16),
               label: const Text('Open Inbox'),
             ),
