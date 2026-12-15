@@ -77,6 +77,15 @@ void main() {
       );
     });
 
+    test('excludes skipped sibling runs', () {
+      final runs = [
+        run(1, status: 'completed', conclusion: 'success'),
+        run(2, status: 'completed', conclusion: 'skipped'),
+        run(3, status: 'completed', conclusion: 'failure'),
+      ];
+      expect(selectableRunKeys(runs, const {}), [key(1), key(3)]);
+    });
+
     test('returns empty when there are no runs', () {
       expect(selectableRunKeys(const [], const {}), isEmpty);
     });
