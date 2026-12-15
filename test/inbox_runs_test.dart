@@ -405,4 +405,60 @@ void main() {
       expect(matches(run(console)), isFalse);
     });
   });
+
+  group('apkDownloadUrlFromReleases', () {
+    Map<String, Object?> release(String tag, List<String> assets) => {
+      'tag_name': tag,
+      'assets': [
+        for (final name in assets)
+          {
+            'name': name,
+            'browser_download_url':
+                'https://github.com/ddertmo/sonora/releases/download/$tag/$name',
+          },
+      ],
+    };
+
+    test('prefers the rolling -latest release APK over a newer versioned one', () {
+      final url = apkDownloadUrlFromReleases([
+        release('v1.2.3', ['Sonora.apk']),
+        release('apk-latest', ['Sonora-latest.apk.sha256', 'Sonora-latest.apk']),
+      ]);
+      expect(
+        url,
+        'https://github.com/ddertmo/sonora/releases/download/apk-latest/'
+        'Sonora-latest.apk',
+      );
+    });
+
+    test('falls back to any release APK when there is no rolling tag', () {
+      final url = apkDownloadUrlFromReleases([
+        release('release-latest', ['CivilWatch.apk']),
+      ]);
+      expect(url, contains('release-latest/CivilWatch.apk'));
+      final versioned = apkDownloadUrlFromReleases([
+        release('v2.0', ['app.apk']),
+      ]);
+      expect(versioned, contains('v2.0/app.apk'));
+    });
+
+    test('skips releases without an APK and ignores junk payloads', () {
+      expect(
+        apkDownloadUrlFromReleases([
+          release('apk-latest', ['notes.txt']),
+          release('v1', ['app.apk']),
+        ]),
+        contains('v1/app.apk'),
+      );
+      expect(apkDownloadUrlFromReleases(const []), isNull);
+      expect(apkDownloadUrlFromReleases(null), isNull);
+      expect(apkDownloadUrlFromReleases({'not': 'a list'}), isNull);
+      expect(
+        apkDownloadUrlFromReleases([
+          release('apk-latest', ['build.sha256']),
+        ]),
+        isNull,
+      );
+    });
+  });
 }
