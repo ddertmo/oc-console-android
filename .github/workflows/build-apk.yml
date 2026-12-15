@@ -86,15 +86,16 @@ jobs:
             echo "::warning::No KEYSTORE_BASE64 secret; falling back to debug signing"
           fi
 
-      # The in-app updater compares this build number against the installed
-      # app's and only offers an update when the published one is higher.
-      # Some installs carry a build number in the thousands (2055) from an
-      # earlier/different build line, while this workflow's run number is
-      # only in the tens — publishing the raw run number would make those
-      # installs "up to date" forever. The fixed offset keeps every future
-      # published build above them while staying monotonic (the run number
-      # only ever increases). The SAME computed number is used for the
-      # APK build below and for version.json's version_code.
+      # The in-app updater compares the published version_code against the
+      # installed app's REAL Android versionCode and only offers an update
+      # when the published one is higher. Some installs carry a build
+      # number in the thousands (2055) from an earlier/different build
+      # line, while this workflow's run number is only in the tens — the
+      # fixed offset keeps every future build above them while staying
+      # monotonic (the run number only ever increases). NOTE: with
+      # --split-per-abi the arm64 APK's real versionCode is this number
+      # + 2000, so version.json below publishes the code read back from
+      # the built APK, not this raw number.
       - name: Compute build number
         id: buildnumber
         run: echo "number=$((100000 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
@@ -116,8 +117,24 @@ jobs:
           SHA=$(cut -d' ' -f1 OC-Console.apk.sha256)
           SIZE=$(stat -c%s OC-Console.apk)
           NAME=$(grep '^version:' pubspec.yaml | sed -E 's/.*:[[:space:]]*([^+]+).*/\1/' | tr -d ' \r')
+          # Publish the APK's REAL versionCode (see Compute build number):
+          # arm64 split adds +2000, so raw build-number here made the
+          # updater compare e.g. 100058 against installed 102057 and say
+          # "up to date" forever. aapt2 ships with the runner's Android
+          # SDK; fall back to build-number + 2000 if it is unavailable.
+          ACTUAL_CODE=''
+          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
+          if [ -n "$AAPT2" ]; then
+            ACTUAL_CODE=$("$AAPT2" dump badging OC-Console.apk 2>/dev/null \
+              | sed -n "s/.*versionCode='\([0-9][0-9]*\)'.*/\1/p" | head -1)
+          fi
+          if [ -z "$ACTUAL_CODE" ]; then
+            echo "::warning::aapt2 unavailable; using build-number + 2000 (arm64 split offset)"
+            ACTUAL_CODE=$(( ${{ steps.buildnumber.outputs.number }} + 2000 ))
+          fi
+          echo "APK versionCode=$ACTUAL_CODE (build-number ${{ steps.buildnumber.outputs.number }})"
           printf '{"version_name":"%s","version_code":%s,"apk":"OC-Console.apk","abi":"arm64-v8a","sha256":"%s","size":%s}\n' \
-            "$NAME" "${{ steps.buildnumber.outputs.number }}" "$SHA" "$SIZE" > version.json
+            "$NAME" "$ACTUAL_CODE" "$SHA" "$SIZE" > version.json
           cat version.json
 
       - name: Upload APK artifact
