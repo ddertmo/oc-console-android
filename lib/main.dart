@@ -338,6 +338,154 @@ String? apkDownloadUrlFromReleases(dynamic decoded) {
   return null;
 }
 
+/// Per-app build-tracking profile: which workflow builds the app, which
+/// rolling release tag it publishes to, and what its APK asset is called.
+/// Stored per build-repo slug so switching apps in the Menu (or via a
+/// task's "Builds in" / auto-detected repo) applies that app's own values
+/// instead of one global tag/file left over from another app. Defaults
+/// come from [defaultBuildProfileForRepo] and are then corrected against
+/// the repo's real workflows/tags/assets fetched from GitHub.
+class BuildTrackingProfile {
+  const BuildTrackingProfile({
+    required this.workflowFile,
+    required this.releaseTag,
+    required this.apkFile,
+  });
+
+  final String workflowFile;
+  final String releaseTag;
+  final String apkFile;
+
+  Map<String, String> toJson() => {
+    'workflow': workflowFile,
+    'tag': releaseTag,
+    'apk': apkFile,
+  };
+
+  static BuildTrackingProfile? fromJson(dynamic value) {
+    if (value is! Map) return null;
+    return BuildTrackingProfile(
+      workflowFile: (value['workflow'] ?? '').toString(),
+      releaseTag: (value['tag'] ?? '').toString(),
+      apkFile: (value['apk'] ?? '').toString(),
+    );
+  }
+
+  @override
+  bool operator ==(Object other) =>
+      other is BuildTrackingProfile &&
+      other.workflowFile == workflowFile &&
+      other.releaseTag == releaseTag &&
+      other.apkFile == apkFile;
+
+  @override
+  int get hashCode => Object.hash(workflowFile, releaseTag, apkFile);
+}
+
+/// Parses the persisted per-repo profile map; junk entries are skipped.
+Map<String, BuildTrackingProfile> parseBuildProfiles(dynamic decoded) {
+  final result = <String, BuildTrackingProfile>{};
+  if (decoded is! Map) return result;
+  for (final entry in decoded.entries) {
+    final profile = BuildTrackingProfile.fromJson(entry.value);
+    if (profile != null && entry.key.toString().isNotEmpty) {
+      result[entry.key.toString()] = profile;
+    }
+  }
+  return result;
+}
+
+/// The build-tracking defaults for [slug] before any GitHub fetch corrects
+/// them. Known apps use their real rolling tag + APK name; any other
+/// Flutter app repo defaults to `apk-latest` + `<repo>-latest.apk` (the
+/// standard Build APK workflow pattern), which the release fetch then
+/// repairs to the repo's actual asset name.
+BuildTrackingProfile defaultBuildProfileForRepo(String slug) {
+  switch (slug.toLowerCase()) {
+    case 'ddertmo/oc-console-android':
+      return const BuildTrackingProfile(
+        workflowFile: 'build-apk.yml',
+        releaseTag: 'apk-latest',
+        apkFile: 'OC-Console.apk',
+      );
+    case 'ddertmo/civilwatch-app':
+      return const BuildTrackingProfile(
+        workflowFile: 'build-apk.yml',
+        releaseTag: 'release-latest',
+        apkFile: 'CivilWatch.apk',
+      );
+    case 'ddertmo/sonora':
+      return const BuildTrackingProfile(
+        workflowFile: 'build-apk.yml',
+        releaseTag: 'apk-latest',
+        apkFile: 'Sonora-latest.apk',
+      );
+    default:
+      final repo = slug.split('/').last.trim();
+      return BuildTrackingProfile(
+        workflowFile: 'build-apk.yml',
+        releaseTag: 'apk-latest',
+        apkFile: '${repo.isEmpty ? 'app' : repo}-latest.apk',
+      );
+  }
+}
+
+/// Picks a release tag from a repo's real tags: our rolling conventions
+/// first (`apk-latest`, then `release-latest`), then any other `-latest`
+/// tag, then the first tag. Null when there are no tags.
+String? pickReleaseTag(Iterable<String> tags) {
+  final list = tags.where((t) => t.isNotEmpty).toList();
+  if (list.isEmpty) return null;
+  for (final preferred in const ['apk-latest', 'release-latest']) {
+    if (list.contains(preferred)) return preferred;
+  }
+  for (final tag in list) {
+    if (tag.endsWith('-latest')) return tag;
+  }
+  return list.first;
+}
+
+/// Picks an APK asset from a release's real assets for [repoSlug]:
+/// prefer one whose name matches the repo (ignoring case/punctuation,
+/// e.g. `CivilWatch.apk` for `civilwatch-app`), then a `-latest.apk`,
+/// then the first APK. Null when the release carries no APK.
+String? pickApkAsset(Iterable<String> assets, String repoSlug) {
+  final list = assets
+      .where((a) => a.toLowerCase().endsWith('.apk'))
+      .toList();
+  if (list.isEmpty) return null;
+  String normalize(String value) =>
+      value.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]'), '');
+  var repoPart = normalize(repoSlug.split('/').last);
+  // Asset names rarely repeat the repo suffix: CivilWatch.apk serves
+  // civilwatch-app and OC-Console.apk serves oc-console-android, so match
+  // on the distinctive core of the repo name.
+  for (final suffix in const ['android', 'app']) {
+    if (repoPart.endsWith(suffix) && repoPart.length > suffix.length + 2) {
+      repoPart = repoPart.substring(0, repoPart.length - suffix.length);
+      break;
+    }
+  }
+  if (repoPart.isNotEmpty) {
+    for (final asset in list) {
+      if (normalize(asset).contains(repoPart)) return asset;
+    }
+  }
+  for (final asset in list) {
+    if (asset.toLowerCase().endsWith('-latest.apk')) return asset;
+  }
+  return list.first;
+}
+
+/// Picks a workflow file from a repo's real workflows: `build-apk.yml`
+/// first, then the first listed file. Null when there are none.
+String? pickWorkflowFile(Iterable<String> files) {
+  final list = files.where((f) => f.isNotEmpty).toList();
+  if (list.isEmpty) return null;
+  if (list.contains('build-apk.yml')) return 'build-apk.yml';
+  return list.first;
+}
+
 /// One GitHub Actions workflow run, as shown in the Inbox (the in-app
 /// equivalent of the GitHub Mobile inbox rows).
 class WorkflowRunInfo {
@@ -1226,6 +1374,12 @@ class _ConsolePageState extends State<ConsolePage> {
   String _buildWorkflow = 'build-apk.yml';
   String _releaseTag = 'apk-latest';
   String _apkAsset = 'Sonora-latest.apk';
+
+  /// Centralized per-app build profiles, keyed by build-repo slug. Every
+  /// [_save] stores the current workflow/tag/APK under the current build
+  /// repo, and switching repos reapplies that repo's own profile (or its
+  /// defaults) instead of leaking another app's tag/file into it.
+  final Map<String, BuildTrackingProfile> _buildProfiles = {};
   final List<String> _repoOptions = [
     'ddertmo/opencode-console',
     'ddertmo/sonora',
@@ -1418,6 +1572,14 @@ class _ConsolePageState extends State<ConsolePage> {
     _releaseTag = _tagController.text.trim();
     _assetController.text = prefs.getString('apk_asset') ?? 'Sonora-latest.apk';
     _apkAsset = _assetController.text.trim();
+    try {
+      final profilesRaw = prefs.getString('build_profiles_v1');
+      if (profilesRaw != null) {
+        _buildProfiles.addAll(parseBuildProfiles(jsonDecode(profilesRaw)));
+      }
+    } catch (_) {
+      // Corrupt profile storage: defaults + GitHub auto-correct rebuild it.
+    }
     _buildOwner.text = prefs.getString('build_owner') ?? 'ddertmo';
     _buildRepo.text = prefs.getString('build_repo') ?? 'sonora';
     _autoMerge = prefs.getBool('auto_merge') ?? true;
@@ -1524,11 +1686,65 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setString('release_tag', _releaseTag);
     _apkAsset = _assetController.text.trim();
     await prefs.setString('apk_asset', _apkAsset);
+    // Centralized per-app profile: remember these exact settings under
+    // the current build repo so switching apps restores them verbatim.
+    if (_buildSlug.isNotEmpty && _buildSlug != '/') {
+      _buildProfiles[_buildSlug] = BuildTrackingProfile(
+        workflowFile: _buildWorkflow,
+        releaseTag: _releaseTag,
+        apkFile: _apkAsset,
+      );
+      await prefs.setString(
+        'build_profiles_v1',
+        jsonEncode({
+          for (final entry in _buildProfiles.entries)
+            entry.key: entry.value.toJson(),
+        }),
+      );
+    }
     await prefs.setString('build_owner', _buildOwner.text.trim());
     await prefs.setString('build_repo', _buildRepo.text.trim());
     await prefs.setBool('auto_merge', _autoMerge);
     await prefs.setString('project_type', _projectType);
     await prefs.setString('task_mode', _taskMode);
+  }
+
+  /// Applies [profile] to the build-tracking controllers and cached values.
+  void _applyBuildProfile(BuildTrackingProfile profile) {
+    _workflowController.text = profile.workflowFile;
+    _buildWorkflow = profile.workflowFile;
+    _tagController.text = profile.releaseTag;
+    _releaseTag = profile.releaseTag;
+    _assetController.text = profile.apkFile;
+    _apkAsset = profile.apkFile;
+  }
+
+  /// Switches the build repository to [slug] as one centralized step:
+  /// remember the outgoing app's profile, apply the incoming app's own
+  /// saved profile (or its defaults), persist, then let [_loadBuildOptions]
+  /// verify workflow/tag/APK against that repo's real GitHub data and
+  /// auto-correct anything stale. Used by every build-repo picker (Menu,
+  /// Task "Builds in", and task-text auto-detection) so they cannot drift.
+  Future<void> _switchBuildRepo(String slug) async {
+    final parts = slug.split('/');
+    if (parts.length != 2 || slug == _buildSlug) return;
+    // Outgoing profile first, while the controllers still describe it.
+    if (_buildSlug.isNotEmpty && _buildSlug != '/') {
+      _buildProfiles[_buildSlug] = BuildTrackingProfile(
+        workflowFile: _workflowController.text.trim(),
+        releaseTag: _tagController.text.trim(),
+        apkFile: _assetController.text.trim(),
+      );
+    }
+    _buildOwner.text = parts[0];
+    _buildRepo.text = parts[1];
+    _applyBuildProfile(
+      _buildProfiles[_buildSlug] ?? defaultBuildProfileForRepo(_buildSlug),
+    );
+    await _save();
+    if (!mounted) return;
+    setState(() {});
+    unawaited(_loadBuildOptions());
   }
 
   /// Self-rescheduling poll: 5s while a reply is pending (live preview feels
@@ -2649,12 +2865,8 @@ class _ConsolePageState extends State<ConsolePage> {
       if (_taskMode != 'chat') {
         final detected = _detectBuildRepoFromText(task);
         if (detected != null && detected != _buildSlug) {
-          final parts = detected.split('/');
-          _buildOwner.text = parts[0];
-          _buildRepo.text = parts[1];
+          await _switchBuildRepo(detected);
           autoBuildRepo = detected;
-          await _save();
-          if (mounted) setState(() {});
         }
       }
 
@@ -4387,16 +4599,9 @@ class _ConsolePageState extends State<ConsolePage> {
                 options: _repoOptions,
                 enabled: !_busy,
                 onChanged: (value) async {
-                  final parts = value.split('/');
-                  if (parts.length == 2) {
-                    _buildOwner.text = parts[0];
-                    _buildRepo.text = parts[1];
-                  }
-                  await _save();
+                  await _switchBuildRepo(value);
                   if (!mounted) return;
-                  setState(() {});
                   _setStatus('Build repository set to $value');
-                  unawaited(_loadBuildOptions());
                 },
               ),
             ],
@@ -4941,9 +5146,6 @@ class _ConsolePageState extends State<ConsolePage> {
   }
 
   void _applyProjectType(String type) {
-    final repoName = _buildRepo.text.trim().isEmpty
-        ? 'app'
-        : _buildRepo.text.trim();
     setState(() => _projectType = type);
     switch (type) {
       case 'web':
@@ -4962,9 +5164,12 @@ class _ConsolePageState extends State<ConsolePage> {
         _assetController.text = '';
         break;
       default:
-        _workflowController.text = 'build-apk.yml';
-        _tagController.text = 'apk-latest';
-        _assetController.text = '$repoName-latest.apk';
+        // This app's own centralized defaults (known repos get their real
+        // tag/APK name; unknown repos get corrected from GitHub on load).
+        final profile = defaultBuildProfileForRepo(_buildSlug);
+        _workflowController.text = profile.workflowFile;
+        _tagController.text = profile.releaseTag;
+        _assetController.text = profile.apkFile;
     }
     _save();
     final template = workflowTemplates[type] ?? androidWorkflowTemplate;
@@ -4975,7 +5180,11 @@ class _ConsolePageState extends State<ConsolePage> {
     if (!_connected || _buildOptionsLoading) return;
     setState(() => _buildOptionsLoading = true);
     try {
-      // Installed workflows in the build repo.
+      // Installed workflows in the build repo. Track THIS repo's list
+      // separately from the cumulative dropdown options: another app's
+      // workflow/tag being in the union must not make a wrong value look
+      // valid for the current repo.
+      final fetchedWorkflows = <String>[];
       var res = await _authedGet(
         Uri.parse(
           'https://api.github.com/repos/$_buildSlug/actions/workflows?per_page=100',
@@ -4988,6 +5197,9 @@ class _ConsolePageState extends State<ConsolePage> {
           if (workflow is! Map) continue;
           final path = (workflow['path'] ?? '').toString();
           final name = path.split('/').last;
+          if (name.isNotEmpty && !fetchedWorkflows.contains(name)) {
+            fetchedWorkflows.add(name);
+          }
           if (name.isNotEmpty && !_workflowOptions.contains(name)) {
             _workflowOptions.add(name);
           }
@@ -4995,6 +5207,7 @@ class _ConsolePageState extends State<ConsolePage> {
       }
 
       // Release tags in the build repo.
+      final fetchedTags = <String>[];
       res = await _authedGet(
         Uri.parse(
           'https://api.github.com/repos/$_buildSlug/releases?per_page=20',
@@ -5005,11 +5218,41 @@ class _ConsolePageState extends State<ConsolePage> {
         for (final release in releases) {
           if (release is! Map) continue;
           final tag = (release['tag_name'] ?? '').toString();
+          if (tag.isNotEmpty && !fetchedTags.contains(tag)) {
+            fetchedTags.add(tag);
+          }
           if (tag.isNotEmpty && !_tagOptions.contains(tag)) {
             _tagOptions.add(tag);
           }
         }
       }
+
+      // Centralized per-app correction: if the current profile's workflow
+      // or tag does not exist in THIS repo (e.g. Sonora still carrying
+      // CivilWatch's release-latest), replace it with this repo's real
+      // default. The APK file is corrected the same way for the chosen
+      // tag in _loadAssetOptions. Saved back into this repo's profile.
+      var corrected = false;
+      final workflowNow = _workflowController.text.trim();
+      if (fetchedWorkflows.isNotEmpty &&
+          !fetchedWorkflows.contains(workflowNow)) {
+        final pick = pickWorkflowFile(fetchedWorkflows);
+        if (pick != null) {
+          _workflowController.text = pick;
+          _buildWorkflow = pick;
+          corrected = true;
+        }
+      }
+      final tagNow = _tagController.text.trim();
+      if (fetchedTags.isNotEmpty && !fetchedTags.contains(tagNow)) {
+        final pick = pickReleaseTag(fetchedTags);
+        if (pick != null) {
+          _tagController.text = pick;
+          _releaseTag = pick;
+          corrected = true;
+        }
+      }
+      if (corrected) await _save();
 
       // Open issues in the target repo (console issue picker).
       res = await _authedGet(
@@ -5082,13 +5325,18 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
       var current = _assetController.text.trim();
-      if (current.isEmpty && names.length > 1) {
-        // Auto-pick the first real APK so the dropdown is never stuck
-        // on "(none)" for an app repository.
-        current = names[1];
-        _assetController.text = current;
-        _apkAsset = current;
-        _save();
+      if (names.length > 1 && !names.contains(current)) {
+        // Auto-correct to this repo/tag's real APK: covers both the old
+        // stuck-on-"(none)" case and a stale file from another app (e.g.
+        // OC-Console.apk still selected while Sonora is the build repo).
+        // The pick prefers an asset matching this repo's name.
+        final pick = pickApkAsset(names, _buildSlug);
+        if (pick != null) {
+          current = pick;
+          _assetController.text = current;
+          _apkAsset = current;
+          _save();
+        }
       }
       if (current.isNotEmpty && !names.contains(current)) {
         names.insert(1, current);
@@ -5669,7 +5917,10 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
                 const SizedBox(height: 4),
                 const Text(
-                  'For app repositories. For websites/other tasks choose “(none)” for the APK file.',
+                  'Saved separately for each app: switching the build '
+                  'repository above applies that app’s own workflow, release '
+                  'tag and APK file automatically. For websites/other tasks '
+                  'choose “(none)” for the APK file.',
                   style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
                 ),
                 const SizedBox(height: 10),
@@ -5695,16 +5946,9 @@ class _ConsolePageState extends State<ConsolePage> {
                       ],
                       onChanged: (value) async {
                         if (value == null) return;
-                        final parts = value.split('/');
-                        if (parts.length == 2) {
-                          _buildOwner.text = parts[0];
-                          _buildRepo.text = parts[1];
-                        }
-                        await _save();
+                        await _switchBuildRepo(value);
                         if (!mounted) return;
-                        setState(() {});
                         _setStatus('Build repository set to $value');
-                        unawaited(_loadBuildOptions());
                       },
                     ),
                     const Text(
