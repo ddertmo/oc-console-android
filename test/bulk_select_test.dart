@@ -111,62 +111,96 @@ void main() {
           conclusion: 'success',
         );
 
+    ({int statusCode, String errorMessage}) ok() =>
+        (statusCode: 204, errorMessage: '');
+
     test('deletes every run in order when all calls succeed', () async {
       final attempted = <int>[];
-      final result = await deleteRunsPermanently(
-        [run(1), run(2), run(3)],
-        (r) async {
-          attempted.add(r.id);
-          return 204;
-        },
-      );
+      final result = await deleteRunsPermanently([run(1), run(2), run(3)], (
+        r,
+      ) async {
+        attempted.add(r.id);
+        return ok();
+      });
       expect(attempted, [1, 2, 3]);
       expect(result.deleted.map((r) => r.id), [1, 2, 3]);
       expect(result.failed, isEmpty);
+      expect(result.firstFailureMessage, isNull);
     });
 
     test('partitions successes and failures, preserving order', () async {
       final result = await deleteRunsPermanently(
         [run(1), run(2), run(3), run(4)],
-        (r) async => r.id.isEven ? 403 : 404,
+        (r) async => (
+          statusCode: r.id.isEven ? 403 : 404,
+          errorMessage: r.id.isEven ? 'Resource not accessible' : '',
+        ),
       );
       expect(result.deleted.map((r) => r.id), [1, 3]);
       expect(result.failed.map((r) => r.id), [2, 4]);
+      expect(result.firstFailureMessage, '403: Resource not accessible');
+    });
+
+    test('keeps the FIRST failure reason when several runs fail', () async {
+      final result = await deleteRunsPermanently(
+        [run(1), run(2)],
+        (r) async => (
+          statusCode: 403,
+          errorMessage: r.id == 1
+              ? 'Resource not accessible by integration'
+              : 'some later error',
+        ),
+      );
+      expect(result.failed.map((r) => r.id), [1, 2]);
+      expect(
+        result.firstFailureMessage,
+        contains('Resource not accessible by integration'),
+      );
     });
 
     test('a thrown error fails that run but the loop continues', () async {
       final attempted = <int>[];
-      final result = await deleteRunsPermanently(
-        [run(1), run(2), run(3)],
-        (r) async {
-          attempted.add(r.id);
-          if (r.id == 2) throw Exception('network down');
-          return 204;
-        },
-      );
+      final result = await deleteRunsPermanently([run(1), run(2), run(3)], (
+        r,
+      ) async {
+        attempted.add(r.id);
+        if (r.id == 2) throw Exception('network down');
+        return ok();
+      });
       expect(attempted, [1, 2, 3]);
       expect(result.deleted.map((r) => r.id), [1, 3]);
       expect(result.failed.map((r) => r.id), [2]);
+      expect(result.firstFailureMessage, contains('network down'));
     });
 
     test('never calls deleteOne for an empty list', () async {
       var called = 0;
-      final result = await deleteRunsPermanently(<WorkflowRunInfo>[], (r) async {
+      final result = await deleteRunsPermanently(<WorkflowRunInfo>[], (
+        r,
+      ) async {
         called++;
-        return 204;
+        return ok();
       });
       expect(called, 0);
       expect(result.deleted, isEmpty);
       expect(result.failed, isEmpty);
+      expect(result.firstFailureMessage, isNull);
     });
 
     test('does not report a failed run as deleted', () async {
-      final result = await deleteRunsPermanently(
-        [run(1)],
-        (r) async => 500,
-      );
+      final result = await deleteRunsPermanently([
+        run(1),
+      ], (r) async => (statusCode: 500, errorMessage: 'server exploded'));
       expect(result.deleted, isEmpty);
       expect(result.failed.map((r) => r.id), [1]);
+      expect(result.firstFailureMessage, '500: server exploded');
+    });
+
+    test('falls back to the status code when no message is given', () async {
+      final result = await deleteRunsPermanently([
+        run(1),
+      ], (r) async => (statusCode: 500, errorMessage: ''));
+      expect(result.firstFailureMessage, 'GitHub error 500');
     });
   });
 
@@ -179,18 +213,22 @@ void main() {
       expect(copy.button, 'Delete permanently');
     });
 
-    test('replies-only selection keeps the local-hide wording', () {
+    test('messages-only selection is permanent on GitHub too', () {
       final copy = bulkDeleteCopy(replyCount: 2, runCount: 0);
-      expect(copy.title, 'Remove 2 here?');
-      expect(copy.body, contains('only be hidden in this app on this phone'));
-      expect(copy.button, 'Remove here');
+      expect(copy.title, 'Permanently delete 2 messages?');
+      expect(copy.body, contains('2 messages will be permanently deleted '
+          'from GitHub'));
+      expect(copy.body, contains('cannot be undone'));
+      expect(copy.body, contains('still running are protected'));
+      expect(copy.body, isNot(contains('only be hidden')));
+      expect(copy.button, 'Delete permanently');
     });
 
     test('mixed selection is honest about both parts', () {
       final copy = bulkDeleteCopy(replyCount: 4, runCount: 2);
-      expect(copy.title, 'Permanently delete 2 runs?');
+      expect(copy.title, 'Permanently delete 4 messages and 2 runs?');
       expect(copy.body, contains('2 runs will be permanently deleted'));
-      expect(copy.body, contains('4 chats/tasks will only be hidden'));
+      expect(copy.body, contains('4 messages will be permanently deleted'));
       expect(copy.body, contains('cannot be undone'));
       expect(copy.button, 'Delete permanently');
     });
@@ -199,6 +237,12 @@ void main() {
       final copy = bulkDeleteCopy(replyCount: 0, runCount: 1);
       expect(copy.title, 'Permanently delete 1 run?');
       expect(copy.body, contains('1 run will be permanently deleted'));
+    });
+
+    test('uses singular wording for a single message', () {
+      final copy = bulkDeleteCopy(replyCount: 1, runCount: 0);
+      expect(copy.title, 'Permanently delete 1 message?');
+      expect(copy.body, contains('1 message will be permanently deleted'));
     });
   });
 
@@ -210,13 +254,119 @@ void main() {
       );
     });
 
-    test('always confirms when the user has not opted out', () {
-      expect(shouldConfirmBulkDelete(skipConfirmed: false, runCount: 2), isTrue);
-      expect(shouldConfirmBulkDelete(skipConfirmed: false, runCount: 0), isTrue);
+    test('suppresses the dialog for message-only permanent deletions too', () {
+      expect(
+        shouldConfirmBulkDelete(
+          skipConfirmed: true,
+          runCount: 0,
+          replyCount: 2,
+        ),
+        isFalse,
+      );
     });
 
-    test('reply-only and empty selections always confirm', () {
+    test('always confirms when the user has not opted out', () {
+      expect(
+        shouldConfirmBulkDelete(skipConfirmed: false, runCount: 2),
+        isTrue,
+      );
+      expect(
+        shouldConfirmBulkDelete(skipConfirmed: false, runCount: 0),
+        isTrue,
+      );
+      expect(
+        shouldConfirmBulkDelete(
+          skipConfirmed: false,
+          runCount: 0,
+          replyCount: 2,
+        ),
+        isTrue,
+      );
+    });
+
+    test('empty selections always confirm', () {
       expect(shouldConfirmBulkDelete(skipConfirmed: true, runCount: 0), isTrue);
+      expect(
+        shouldConfirmBulkDelete(
+          skipConfirmed: true,
+          runCount: 0,
+          replyCount: 0,
+        ),
+        isTrue,
+      );
+    });
+  });
+
+  group('deleteItemsPermanently (message comments)', () {
+    test('partitions comment ids and keeps the first failure reason', () async {
+      final attempted = <int>[];
+      final result = await deleteItemsPermanently<int>([11, 12, 13], (id) async {
+        attempted.add(id);
+        return id == 12
+            ? (statusCode: 403, errorMessage: 'Resource not accessible')
+            : (statusCode: 204, errorMessage: '');
+      });
+      expect(attempted, [11, 12, 13]);
+      expect(result.deleted, [11, 13]);
+      expect(result.failed, [12]);
+      expect(result.firstFailureMessage, '403: Resource not accessible');
+    });
+
+    test('a thrown error fails that comment but the loop continues', () async {
+      final result = await deleteItemsPermanently<int>([11, 12], (id) async {
+        if (id == 11) throw Exception('network down');
+        return (statusCode: 204, errorMessage: '');
+      });
+      expect(result.deleted, [12]);
+      expect(result.failed, [11]);
+      expect(result.firstFailureMessage, contains('network down'));
+    });
+  });
+
+  group('replyIsRunningAt', () {
+    ({String body, bool isMine}) row(String body, {bool mine = false}) =>
+        (body: body, isMine: mine);
+
+    test('protects the running ack and the task message that started it', () {
+      final replies = [
+        row('⏳ Working on it…'),
+        row('/oc Fix the player', mine: true),
+        row('✅ Done', mine: false),
+      ];
+      expect(replyIsRunningAt(replies, 0), isTrue);
+      expect(replyIsRunningAt(replies, 1), isTrue);
+      expect(replyIsRunningAt(replies, 2), isFalse);
+    });
+
+    test('does not protect older own messages', () {
+      final replies = [
+        row('⏳ Working on it…'),
+        row('/oc New task', mine: true),
+        row('✅ Done'),
+        row('/oc Old task', mine: true),
+      ];
+      expect(replyIsRunningAt(replies, 1), isTrue);
+      expect(replyIsRunningAt(replies, 3), isFalse);
+    });
+
+    test('a finished ack (done reply after it) is deletable history', () {
+      final replies = [
+        row('✅ Done'),
+        row('⏳ Working on it…'),
+        row('/oc Fix it', mine: true),
+      ];
+      expect(replyIsRunningAt(replies, 0), isFalse);
+      expect(replyIsRunningAt(replies, 1), isFalse);
+      expect(replyIsRunningAt(replies, 2), isFalse);
+    });
+
+    test('chat replies and empty lists are never running tasks', () {
+      final replies = [row('💬 Assistant\nhello'), row('hi', mine: true)];
+      expect(replyIsRunningAt(replies, 0), isFalse);
+      expect(replyIsRunningAt(replies, 1), isFalse);
+      expect(replyIsRunningAt(const [], 0), isFalse);
+      expect(replyIsRunningAt(replies, 9), isFalse);
+      expect(replyIsRunningAt(replies, -1), isFalse);
     });
   });
 }
