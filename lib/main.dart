@@ -1196,10 +1196,56 @@ bool replyBodyIsDone(String body) =>
 bool replyBodyIsFailed(String body) =>
     body.contains('❌') || body.trimLeft().startsWith('Failed');
 
+/// A task run times out after 350 minutes (~5h50m). An ack older than this
+/// with no result after it is certainly dead (the run died or was deleted
+/// before posting). Use a real Duration comparison — not `inHours`, which
+/// truncates and would treat a 5h59m ack as fresh past the 6h mark.
+const Duration workingAckTimeout = Duration(hours: 6);
+
+/// True when an ack created at [created] is older than [workingAckTimeout] as
+/// of [now]. Null clock values are treated as not expired (back-compat for
+/// callers without timestamps; GitHub normally supplies created_at).
+bool ackHasExpired(DateTime? created, DateTime? now) =>
+    created != null &&
+    now != null &&
+    now.difference(created) > workingAckTimeout;
+
+/// True only when the reply at [index] is the newest bot reply, is an
+/// unfinished "Working on it" ack (not a chat/done/failed result), and is
+/// older than [workingAckTimeout] — a run that died with no result ever
+/// posted. An ack with a newer result completed normally and is NOT stale.
+/// Newest-first list; pure helper (unit-testable).
+bool replyIsStaleAckAt(
+  List<({String body, bool isMine, DateTime? created})> repliesNewestFirst,
+  int index, {
+  DateTime? now,
+}) {
+  if (index < 0 || index >= repliesNewestFirst.length) return false;
+  final r = repliesNewestFirst[index];
+  if (r.isMine) return false;
+  final body = r.body;
+  if (replyBodyIsChat(body) ||
+      replyBodyIsDone(body) ||
+      replyBodyIsFailed(body)) {
+    return false;
+  }
+  if (!body.contains('Working on it')) return false;
+  // Must be the newest bot reply: a newer chat/done/failed result means the
+  // task finished and this ack is just completed history, not a stale run.
+  for (var i = 0; i < index; i++) {
+    if (!repliesNewestFirst[i].isMine) return false;
+  }
+  return ackHasExpired(r.created, now);
+}
+
 /// Whether the newest bot reply is still an in-progress ack (not a finished
-/// chat/done/failed result). Replies are newest-first. This stops a stale
-/// "Working on it" quote from leaving a permanent live banner on screen.
-bool isLatestReplyWorking(Iterable<({String body, bool isMine})> replies) {
+/// chat/done/failed result or an ack older than [workingAckTimeout] with no
+/// result). Replies are newest-first. This stops a stale "Working on it"
+/// quote from leaving a permanent live banner on screen.
+bool isLatestReplyWorking(
+  Iterable<({String body, bool isMine, DateTime? created})> replies, {
+  DateTime? now,
+}) {
   for (final r in replies) {
     if (r.isMine) continue;
     final body = r.body;
@@ -1208,6 +1254,7 @@ bool isLatestReplyWorking(Iterable<({String body, bool isMine})> replies) {
         replyBodyIsFailed(body)) {
       return false;
     }
+    if (ackHasExpired(r.created, now)) return false;
     return body.contains('Working on it');
   }
   return false;
@@ -1221,11 +1268,12 @@ bool isLatestReplyWorking(Iterable<({String body, bool isMine})> replies) {
 /// NOT protected. Running tasks cannot be deleted — on GitHub or here —
 /// until they finish. Pure helper (unit-testable).
 bool replyIsRunningAt(
-  List<({String body, bool isMine})> repliesNewestFirst,
-  int index,
-) {
+  List<({String body, bool isMine, DateTime? created})> repliesNewestFirst,
+  int index, {
+  DateTime? now,
+}) {
   if (index < 0 || index >= repliesNewestFirst.length) return false;
-  if (!isLatestReplyWorking(repliesNewestFirst)) return false;
+  if (!isLatestReplyWorking(repliesNewestFirst, now: now)) return false;
   var botIndex = -1;
   for (var i = 0; i < repliesNewestFirst.length; i++) {
     if (!repliesNewestFirst[i].isMine) {
@@ -1498,8 +1546,16 @@ class _ConsolePageState extends State<ConsolePage> {
     return [(number: _issueNumber, title: 'Console'), ...visible];
   }
 
-  /// True while the assistant owes us a reply (fast polling window).
-  bool get _awaitingReply => _busy || _replies.any((r) => !r.isMine && r.isAck);
+  /// True while the assistant owes us a reply (fast polling window). A stale
+  /// ack with no result past [workingAckTimeout] no longer keeps this alive.
+  bool get _awaitingReply =>
+      _busy ||
+      isLatestReplyWorking(
+        _replies.map(
+          (r) => (body: r.body, isMine: r.isMine, created: r.created),
+        ),
+        now: DateTime.now(),
+      );
 
   Future<void> _persistHiddenIds() async {
     try {
@@ -3443,8 +3499,11 @@ class _ConsolePageState extends State<ConsolePage> {
     final index = _replies.indexOf(reply);
     if (index < 0) return false;
     return replyIsRunningAt(
-      _replies.map((r) => (body: r.body, isMine: r.isMine)).toList(),
+      _replies
+          .map((r) => (body: r.body, isMine: r.isMine, created: r.created))
+          .toList(),
       index,
+      now: DateTime.now(),
     );
   }
 
@@ -4011,7 +4070,10 @@ class _ConsolePageState extends State<ConsolePage> {
   Widget build(BuildContext context) {
     final hasWorking =
         isLatestReplyWorking(
-          _replies.map((r) => (body: r.body, isMine: r.isMine)),
+          _replies.map(
+            (r) => (body: r.body, isMine: r.isMine, created: r.created),
+          ),
+          now: DateTime.now(),
         ) ||
         _runs.any((r) => r.isRunning || r.isFailure);
     return Scaffold(
@@ -4105,7 +4167,8 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Widget _buildWorkingBanner() {
     final working = isLatestReplyWorking(
-      _replies.map((r) => (body: r.body, isMine: r.isMine)),
+      _replies.map((r) => (body: r.body, isMine: r.isMine, created: r.created)),
+      now: DateTime.now(),
     );
     if (!working) return const SizedBox.shrink();
     return Padding(
@@ -7602,9 +7665,16 @@ class _ConsolePageState extends State<ConsolePage> {
       label = 'Done';
       icon = Icons.check_circle_outline;
     } else if (reply.isAck) {
+      final stale = replyIsStaleAckAt(
+        _replies
+            .map((r) => (body: r.body, isMine: r.isMine, created: r.created))
+            .toList(),
+        _replies.indexOf(reply),
+        now: DateTime.now(),
+      );
       color = _amber;
-      label = 'Working on it';
-      icon = Icons.hourglass_top;
+      label = stale ? 'No result' : 'Working on it';
+      icon = stale ? Icons.error_outline : Icons.hourglass_top;
     } else {
       color = _blue;
       label = 'Bot reply';

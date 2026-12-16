@@ -333,8 +333,16 @@ void main() {
   });
 
   group('replyIsRunningAt', () {
-    ({String body, bool isMine}) row(String body, {bool mine = false}) =>
-        (body: body, isMine: mine);
+    final now = DateTime.utc(2026, 12, 13, 12, 0);
+    ({String body, bool isMine, DateTime? created}) row(
+      String body, {
+      bool mine = false,
+      DateTime? created,
+    }) => (
+      body: body,
+      isMine: mine,
+      created: created ?? now,
+    );
 
     test('protects the running ack and the task message that started it', () {
       final replies = [
@@ -342,9 +350,9 @@ void main() {
         row('/oc Fix the player', mine: true),
         row('✅ Done', mine: false),
       ];
-      expect(replyIsRunningAt(replies, 0), isTrue);
-      expect(replyIsRunningAt(replies, 1), isTrue);
-      expect(replyIsRunningAt(replies, 2), isFalse);
+      expect(replyIsRunningAt(replies, 0, now: now), isTrue);
+      expect(replyIsRunningAt(replies, 1, now: now), isTrue);
+      expect(replyIsRunningAt(replies, 2, now: now), isFalse);
     });
 
     test('does not protect older own messages', () {
@@ -354,8 +362,8 @@ void main() {
         row('✅ Done'),
         row('/oc Old task', mine: true),
       ];
-      expect(replyIsRunningAt(replies, 1), isTrue);
-      expect(replyIsRunningAt(replies, 3), isFalse);
+      expect(replyIsRunningAt(replies, 1, now: now), isTrue);
+      expect(replyIsRunningAt(replies, 3, now: now), isFalse);
     });
 
     test('a finished ack (done reply after it) is deletable history', () {
@@ -364,18 +372,30 @@ void main() {
         row('⏳ Working on it…'),
         row('/oc Fix it', mine: true),
       ];
-      expect(replyIsRunningAt(replies, 0), isFalse);
-      expect(replyIsRunningAt(replies, 1), isFalse);
-      expect(replyIsRunningAt(replies, 2), isFalse);
+      expect(replyIsRunningAt(replies, 0, now: now), isFalse);
+      expect(replyIsRunningAt(replies, 1, now: now), isFalse);
+      expect(replyIsRunningAt(replies, 2, now: now), isFalse);
+    });
+
+    test('a stale ack past 6h and its task message are deletable', () {
+      final replies = [
+        row(
+          '⏳ Working on it…',
+          created: now.subtract(const Duration(hours: 6, minutes: 1)),
+        ),
+        row('/oc Fix it', mine: true),
+      ];
+      expect(replyIsRunningAt(replies, 0, now: now), isFalse);
+      expect(replyIsRunningAt(replies, 1, now: now), isFalse);
     });
 
     test('chat replies and empty lists are never running tasks', () {
       final replies = [row('💬 Assistant\nhello'), row('hi', mine: true)];
-      expect(replyIsRunningAt(replies, 0), isFalse);
-      expect(replyIsRunningAt(replies, 1), isFalse);
-      expect(replyIsRunningAt(const [], 0), isFalse);
-      expect(replyIsRunningAt(replies, 9), isFalse);
-      expect(replyIsRunningAt(replies, -1), isFalse);
+      expect(replyIsRunningAt(replies, 0, now: now), isFalse);
+      expect(replyIsRunningAt(replies, 1, now: now), isFalse);
+      expect(replyIsRunningAt(const [], 0, now: now), isFalse);
+      expect(replyIsRunningAt(replies, 9, now: now), isFalse);
+      expect(replyIsRunningAt(replies, -1, now: now), isFalse);
     });
   });
 }
