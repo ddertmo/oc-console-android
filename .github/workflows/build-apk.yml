@@ -1,223 +1,42 @@
-name: Build APK
+name: Build APK (test)
 
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - '**.md'
   workflow_dispatch:
 
 permissions:
-  contents: write
-
-concurrency:
-  group: apk-${{ github.ref }}
-  cancel-in-progress: true
+  contents: read
 
 jobs:
   apk:
-    name: Flutter release APK
+    name: Flutter APK test build
     runs-on: ubuntu-latest
     timeout-minutes: 60
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-
-      - name: Set up JDK 21
+      - uses: actions/checkout@v4
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '21'
-
-      - name: Set up Flutter 3.50.2
+          java-version: '17'
+      - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
-          flutter-version: '3.50.2'
           cache: true
-
-      - name: Show environment
-        run: |
-          flutter --version
-          java -version
-          echo "ANDROID_HOME=${ANDROID_HOME:-unset}"
-          df -h
-
-      - name: Preinstall Android SDK packages (best effort)
-        run: |
-          if command -v sdkmanager >/dev/null 2>&1; then
-            yes | sdkmanager --licenses >/dev/null 2>&1 || true
-            sdkmanager --install \
-              "platforms;android-37.0" \
-              "build-tools;37.0.0" \
-              "ndk;28.2.13676358" >/dev/null 2>&1 || true
-          else
-            echo "sdkmanager not on PATH; Gradle will resolve SDK packages"
-          fi
-
-      - name: Resolve dependencies
+      - name: Install dependencies
         run: flutter pub get
-
-      - name: Analyze (non-blocking)
-        run: flutter analyze || true
-
       - name: Test
         run: flutter test
-
-      # Stable release signing from repo secrets (KEYSTORE_BASE64 etc.).
-      # Same key every build, so updates install over the old app with
-      # user data intact. Falls back to debug signing if secrets are unset.
-      - name: Set up release signing
-        env:
-          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/oc-console.p12"
-            {
-              echo "storeFile=$RUNNER_TEMP/oc-console.p12"
-              echo "storePassword=$KEYSTORE_PASSWORD"
-              echo "keyAlias=$KEY_ALIAS"
-              echo "keyPassword=$KEY_PASSWORD"
-            } > android/keystore.properties
-            echo "Release signing configured from secrets."
-          else
-            echo "::warning::No KEYSTORE_BASE64 secret; falling back to debug signing"
-          fi
-
-      # The in-app updater compares the published version_code against the
-      # installed app's REAL Android versionCode and only offers an update
-      # when the published one is higher. Some installs carry a build
-      # number in the thousands (2055) from an earlier/different build
-      # line, while this workflow's run number is only in the tens — the
-      # fixed offset keeps every future build above them while staying
-      # monotonic (the run number only ever increases). NOTE: with
-      # --split-per-abi the arm64 APK's real versionCode is this number
-      # + 2000, so version.json below publishes the code read back from
-      # the built APK, not this raw number.
-      - name: Compute build number
-        id: buildnumber
-        run: echo "number=$((100000 + ${{ github.run_number }}))" >> "$GITHUB_OUTPUT"
-
-      # arm64-only split APK: roughly half the size of the universal APK.
-      # --build-number is the in-app updater's version code (see above);
-      # --build-name comes from pubspec.yaml (1.1.0).
-      - name: Build release APK (arm64)
-        run: |
-          flutter build apk --release --split-per-abi \
-            --build-number=${{ steps.buildnumber.outputs.number }}
-
-      - name: APK info and version file
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          APK=build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
-          ls -lh "$APK"
-          cp "$APK" OC-Console.apk
-          sha256sum OC-Console.apk | tee OC-Console.apk.sha256
-          SHA=$(cut -d' ' -f1 OC-Console.apk.sha256)
-          SIZE=$(stat -c%s OC-Console.apk)
-          NAME=$(grep '^version:' pubspec.yaml | sed -E 's/.*:[[:space:]]*([^+]+).*/\1/' | tr -d ' \r')
-          # Publish the APK's REAL versionCode (see Compute build number):
-          # arm64 split adds +2000, so raw build-number here made the
-          # updater compare e.g. 100058 against installed 102057 and say
-          # "up to date" forever. aapt2 ships with the runner's Android
-          # SDK; fall back to build-number + 2000 if it is unavailable.
-          ACTUAL_CODE=''
-          AAPT2=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | sort -V | tail -1)
-          if [ -n "$AAPT2" ]; then
-            ACTUAL_CODE=$("$AAPT2" dump badging OC-Console.apk 2>/dev/null \
-              | sed -n "s/.*versionCode='\([0-9][0-9]*\)'.*/\1/p" | head -1)
-          fi
-          if [ -z "$ACTUAL_CODE" ]; then
-            echo "::warning::aapt2 unavailable; using build-number + 2000 (arm64 split offset)"
-            ACTUAL_CODE=$(( ${{ steps.buildnumber.outputs.number }} + 2000 ))
-          fi
-          echo "APK versionCode=$ACTUAL_CODE (build-number ${{ steps.buildnumber.outputs.number }})"
-
-          # Read the PREVIOUS version.json before the publish step clobbers it.
-          # Its last_sha marks the commits already shipped in the last build.
-          PREV_SHA=''
-          gh release download apk-latest --repo "$GITHUB_REPOSITORY" \
-            -p version.json -O prev-version.json >/dev/null 2>&1 || true
-          if [ -f prev-version.json ]; then
-            PREV_SHA=$(python3 -c \
-              'import json; d=json.load(open("prev-version.json")); print(d.get("last_sha") or "")' \
-              2>/dev/null || true)
-          fi
-
-          CHANGES=''
-          if [ -n "$PREV_SHA" ]; then
-            # Skip merge/chore noise; a missing/invalid SHA just yields the
-            # generic fallback below (first-ever run, force-push, etc.).
-            CHANGES=$(git log --no-merges --pretty=%s "$PREV_SHA..HEAD" 2>/dev/null \
-              | grep -viE '^(merge([[:space:]]|:)|chore([[:space:]]|:|\(|\[|$))' \
-              | head -20 || true)
-          fi
-
-          export CHANGES VERSION_NAME="$NAME" VERSION_CODE="$ACTUAL_CODE" APK_SHA="$SHA" APK_SIZE="$SIZE"
-          python3 - <<'PY'
-          import json, os
-          from datetime import datetime, timezone
-
-          changes = [line.strip() for line in os.environ.get('CHANGES', '').splitlines() if line.strip()]
-          if not changes:
-              changes = ['Bug fixes and improvements.']
-
-          data = {
-              'version_name': os.environ['VERSION_NAME'],
-              'version_code': int(os.environ['VERSION_CODE']),
-              'apk': 'OC-Console.apk',
-              'abi': 'arm64-v8a',
-              'sha256': os.environ['APK_SHA'],
-              'size': int(os.environ['APK_SIZE']),
-              'published_at': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-              'changes': changes,
-              'last_sha': os.environ.get('GITHUB_SHA', ''),
-          }
-          with open('version.json', 'w') as f:
-              json.dump(data, f, ensure_ascii=False)
-              f.write('\n')
-          PY
-          python3 -m json.tool version.json >/dev/null
-          cat version.json
-
-      - name: Upload APK artifact
+      - name: Build arm64 APK
+        run: flutter build apk --release --split-per-abi
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: oc-console-apk
-          path: |
-            OC-Console.apk
-            OC-Console.apk.sha256
-            version.json
+          name: app-arm64-apk
+          path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           if-no-files-found: error
-          compression-level: 0
           retention-days: 14
-
-      - name: Publish APK release
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          TAG=apk-latest
-          gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1 || \
-            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "OC Console — latest APK" \
-              --notes "Auto-built from main at ${GITHUB_SHA}."
-          gh release upload "$TAG" OC-Console.apk OC-Console.apk.sha256 version.json \
-            --repo "$GITHUB_REPOSITORY" --clobber
-          gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --latest
-
-      - name: Summary
-        run: |
-          {
-            echo "### OC Console APK"
-            echo
-            echo "Download: https://github.com/${GITHUB_REPOSITORY}/releases/download/apk-latest/OC-Console.apk"
-            echo
-            echo '```'
-            cat OC-Console.apk.sha256
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
