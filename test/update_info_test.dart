@@ -52,6 +52,20 @@ void main() {
     });
   });
 
+  group('formatUpdateSizeLabel', () {
+    test('returns empty for missing or non-positive sizes', () {
+      expect(formatUpdateSizeLabel(0), '');
+      expect(formatUpdateSizeLabel(-5), '');
+    });
+
+    test('formats bytes, KB and MB', () {
+      expect(formatUpdateSizeLabel(512), '512 B');
+      expect(formatUpdateSizeLabel(1536), '1.5 KB');
+      expect(formatUpdateSizeLabel(1048576), '1.0 MB');
+      expect(formatUpdateSizeLabel(12582912), '12.0 MB');
+    });
+  });
+
   group('shouldReuseDownloadedApk', () {
     bool reuse({
       int? saved = 123,
