@@ -194,6 +194,59 @@ String? extractTaskPrompt(String body) {
   return (prompt == null || prompt.isEmpty) ? null : prompt;
 }
 
+/// Human-readable change list from `version.json`. Tolerant of missing or
+/// wrong-typed fields so an older version.json never breaks the popup.
+List<String> updateChangesFromInfo(Map<String, dynamic> info) {
+  final raw = info['changes'];
+  final Iterable<dynamic> items;
+  if (raw is List) {
+    items = raw;
+  } else if (raw is String) {
+    items = [raw];
+  } else {
+    return const <String>[];
+  }
+  return items
+      .where((e) => e != null)
+      .map((e) => e.toString().trim())
+      .where((s) => s.isNotEmpty)
+      .toList(growable: false);
+}
+
+/// Formats `published_at` (UTC ISO-8601) for the popup without `intl`.
+/// Returns null for missing/unparseable values.
+String? formatUpdatePublishedAt(Map<String, dynamic> info) {
+  final parsed = DateTime.tryParse((info['published_at'] ?? '').toString());
+  if (parsed == null) return null;
+  final utc = parsed.toUtc();
+  const months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  final hh = utc.hour.toString().padLeft(2, '0');
+  final mm = utc.minute.toString().padLeft(2, '0');
+  return '${months[utc.month - 1]} ${utc.day}, ${utc.year} at $hh:$mm UTC';
+}
+
+/// True when a previously downloaded APK can be reused for [remoteVersionCode]
+/// instead of downloading again. Requires a matching persisted version, an
+/// existing file, a matching size (when published) and a matching SHA-256.
+bool shouldReuseDownloadedApk({
+  int? savedVersionCode,
+  required int remoteVersionCode,
+  required bool fileExists,
+  required int actualSize,
+  required int expectedSize,
+  required bool shaMatches,
+}) {
+  return savedVersionCode != null &&
+      savedVersionCode == remoteVersionCode &&
+      remoteVersionCode > 0 &&
+      fileExists &&
+      (expectedSize <= 0 || actualSize == expectedSize) &&
+      shaMatches;
+}
+
 /// Chat channels (issues) still visible after local hides. Order is stable
 /// (the order returned by GitHub / the app's presets).
 List<({int number, String title})> visibleChatChannels(
@@ -1484,6 +1537,11 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _updateDismissed = false;
   double _updateProgress = 0;
   String? _updateError;
+  // Verified APK kept on disk so a second Download tap reuses it instead of
+  // fetching again. Guard against showing the what's-changed popup twice.
+  String? _downloadedApkPath;
+  int? _downloadedApkVersionCode;
+  bool _updatePopupOpen = false;
 
   // Project-type presets + fetched dropdown options (Menu tab).
   String _projectType = 'android';
@@ -1579,6 +1637,26 @@ class _ConsolePageState extends State<ConsolePage> {
     } catch (_) {}
   }
 
+  Future<void> _persistDownloadedUpdate(String path, int code) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('update_apk_path', path);
+      await prefs.setInt('update_apk_version_code', code);
+    } catch (_) {
+      // Reuse is an optimisation; losing it only means a fresh download.
+    }
+  }
+
+  Future<void> _clearDownloadedUpdate() async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.remove('update_apk_path');
+      await prefs.remove('update_apk_version_code');
+    } catch (_) {}
+    _downloadedApkPath = null;
+    _downloadedApkVersionCode = null;
+  }
+
   /// Persisted only when the user confirms the run-delete dialog with the
   /// "Never show again" box ticked; cancel/dismiss never writes this flag.
   Future<void> _persistSkipBulkDeleteConfirm() async {
@@ -1648,6 +1726,8 @@ class _ConsolePageState extends State<ConsolePage> {
         : DateTime.tryParse(inboxSeenText);
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
+    _downloadedApkPath = prefs.getString('update_apk_path');
+    _downloadedApkVersionCode = prefs.getInt('update_apk_version_code');
     _hiddenIds.addAll(
       (prefs.getStringList('hidden_comment_ids') ?? [])
           .map(int.tryParse)
@@ -2199,9 +2279,14 @@ class _ConsolePageState extends State<ConsolePage> {
             _updateDismissed = false;
           });
         }
+        if (mounted) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) unawaited(_showUpdatePopup(readyToInstall: false));
+          });
+        }
         if (manual) {
           _setStatus('Update available.');
-          _showMessage('Update available — tap Update now to install it here.');
+          _showMessage('Update available.');
         }
       } else if (manual) {
         _setStatus('You are up to date.');
@@ -2218,9 +2303,68 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Returns the saved APK only when it still verifies for this exact remote
+  /// version. A stale/corrupt file is deleted so the download path is clean.
+  Future<File?> _verifiedDownloadedUpdateFile(Map<String, dynamic> info) async {
+    final remoteCode = int.tryParse('${info['version_code'] ?? ''}') ?? 0;
+    final path = _downloadedApkPath ??
+        '${(await getTemporaryDirectory()).path}/OC-Console-update.apk';
+    final file = File(path);
+    var exists = false;
+    try {
+      exists = await file.exists();
+    } catch (_) {}
+    if (!exists) return null;
+
+    var actualSize = 0;
+    try {
+      actualSize = file.lengthSync();
+    } catch (_) {}
+    final expectedSize = int.tryParse('${info['size'] ?? ''}') ?? 0;
+    final expectedSha = (info['sha256'] ?? '').toString().toLowerCase();
+    var shaMatches = false;
+    if (expectedSha.isNotEmpty) {
+      try {
+        final digest = await crypto.sha256.bind(file.openRead()).first;
+        shaMatches = digest.toString() == expectedSha;
+      } catch (_) {}
+    }
+
+    if (shouldReuseDownloadedApk(
+      savedVersionCode: _downloadedApkVersionCode,
+      remoteVersionCode: remoteCode,
+      fileExists: exists,
+      actualSize: actualSize,
+      expectedSize: expectedSize,
+      shaMatches: shaMatches,
+    )) {
+      return file;
+    }
+
+    // Persisted for this version but no longer valid: clear it so a fresh
+    // download runs instead of leaving the user stuck on a broken file.
+    if (_downloadedApkVersionCode == remoteCode && remoteCode > 0) {
+      try {
+        await file.delete();
+      } catch (_) {}
+      await _clearDownloadedUpdate();
+    }
+    return null;
+  }
+
+  /// Downloads+verifies the update, then shows the Install popup. Opening the
+  /// system installer is a separate, explicit tap (see [_tryOpenInstaller]).
   Future<void> _downloadAndInstallUpdate() async {
     final info = _updateInfo;
     if (_downloadingUpdate || info == null) return;
+
+    // A verified file for this version already exists — skip the network.
+    final reused = await _verifiedDownloadedUpdateFile(info);
+    if (reused != null) {
+      _showInstallPopupNextFrame();
+      return;
+    }
+
     setState(() {
       _downloadingUpdate = true;
       _updateProgress = 0;
@@ -2256,6 +2400,11 @@ class _ConsolePageState extends State<ConsolePage> {
       }
       await sink.close();
 
+      final expectedSize = int.tryParse('${info['size'] ?? ''}') ?? 0;
+      if (expectedSize > 0 && file.lengthSync() != expectedSize) {
+        await file.delete();
+        throw Exception('downloaded file failed size verification');
+      }
       final expected = (info['sha256'] ?? '').toString().toLowerCase();
       if (expected.isNotEmpty) {
         final digest = await crypto.sha256.bind(file.openRead()).first;
@@ -2265,15 +2414,14 @@ class _ConsolePageState extends State<ConsolePage> {
         }
       }
 
-      _showMessage('Downloaded. Opening installer…');
-      final ok = await _installerChannel.invokeMethod<bool>('installApk', {
-        'path': file.path,
-      });
-      if (ok != true) {
-        throw Exception('could not open the installer');
+      final code = int.tryParse('${info['version_code'] ?? ''}') ?? 0;
+      await _persistDownloadedUpdate(file.path, code);
+      _downloadedApkPath = file.path;
+      _downloadedApkVersionCode = code;
+      if (mounted) {
+        setState(() => _updateError = null);
+        _showInstallPopupNextFrame();
       }
-      _setStatus('Installer opened. Tap Install to finish updating.');
-      _showMessage('Installer opened — tap Install to finish updating.');
     } catch (e, stack) {
       AppLog.logError('updateDownload', e, stack);
       if (mounted) {
@@ -2283,6 +2431,174 @@ class _ConsolePageState extends State<ConsolePage> {
     } finally {
       client?.close();
       if (mounted) setState(() => _downloadingUpdate = false);
+    }
+  }
+
+  /// Opens the native installer for the saved APK. Returns null on success,
+  /// otherwise a visible error message; the file is never deleted here so
+  /// Install again keeps working without re-downloading.
+  Future<String?> _tryOpenInstaller() async {
+    final path = _downloadedApkPath;
+    if (path == null || path.isEmpty) {
+      const msg = 'No downloaded update found. Tap Download to try again.';
+      if (mounted) setState(() => _updateError = msg);
+      return msg;
+    }
+    try {
+      final ok = await _installerChannel.invokeMethod<bool>('installApk', {
+        'path': path,
+      });
+      if (ok == true) {
+        _setStatus('Installer opened. Tap Install to finish updating.');
+        return null;
+      }
+      throw Exception('installer did not open');
+    } catch (e) {
+      final msg = 'Could not open the installer: $e\n'
+          'Your download is saved — tap Install again.';
+      if (mounted) setState(() => _updateError = msg);
+      return msg;
+    }
+  }
+
+  /// Defers the Install popup a frame so the popup that triggered the
+  /// download (or reuse) has fully closed and reset its guard first.
+  void _showInstallPopupNextFrame() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_showUpdatePopup(readyToInstall: true));
+    });
+  }
+
+  /// The single what's-changed popup, used for both states: `Download`
+  /// when an update is available, `Install` once a verified file is saved.
+  /// No release/browser links are shown — everything happens in-app.
+  Future<void> _showUpdatePopup({required bool readyToInstall}) async {
+    final info = _updateInfo;
+    if (!mounted || _updatePopupOpen || info == null) return;
+    _updatePopupOpen = true;
+    final navigator = Navigator.of(context);
+    try {
+      final version = (info['version_name'] ?? '').toString();
+      final released = formatUpdatePublishedAt(info);
+      final changes = updateChangesFromInfo(info);
+      var popupError = _updateError;
+      var busy = false;
+
+      await showDialog<void>(
+        context: context,
+        barrierDismissible: false,
+        builder: (dialogContext) {
+          return StatefulBuilder(
+            builder: (ctx, setDialogState) {
+              return AlertDialog(
+                backgroundColor: _card,
+                title: Row(
+                  children: [
+                    const Icon(Icons.system_update_alt, color: _accent, size: 22),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Text(
+                        version.isEmpty
+                            ? "What's changed"
+                            : "What's changed — v$version",
+                        style: const TextStyle(
+                          fontSize: 17,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+                content: SizedBox(
+                  width: double.maxFinite,
+                  child: SingleChildScrollView(
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (released != null)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 12),
+                            child: Text(
+                              'Released $released',
+                              style: const TextStyle(
+                                color: _muted,
+                                fontSize: 12.5,
+                              ),
+                            ),
+                          ),
+                        if (changes.isEmpty)
+                          const Text(
+                            '• Bug fixes and improvements.',
+                            style: TextStyle(
+                              color: _text,
+                              fontSize: 13.5,
+                              height: 1.5,
+                            ),
+                          )
+                        else
+                          for (final change in changes)
+                            Padding(
+                              padding: const EdgeInsets.only(bottom: 6),
+                              child: Text(
+                                '• $change',
+                                style: const TextStyle(
+                                  color: _text,
+                                  fontSize: 13.5,
+                                  height: 1.5,
+                                ),
+                              ),
+                            ),
+                        if (popupError != null) ...[
+                          const SizedBox(height: 12),
+                          SelectableText(
+                            popupError!,
+                            style: const TextStyle(color: _red, fontSize: 12.5),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: busy ? null : () => navigator.pop(),
+                    child: const Text('Later'),
+                  ),
+                  FilledButton.icon(
+                    onPressed: busy
+                        ? null
+                        : () async {
+                            if (readyToInstall) {
+                              setDialogState(() => busy = true);
+                              final err = await _tryOpenInstaller();
+                              if (err == null) {
+                                navigator.pop();
+                              } else if (ctx.mounted) {
+                                setDialogState(() {
+                                  popupError = err;
+                                  busy = false;
+                                });
+                              }
+                            } else {
+                              navigator.pop();
+                              unawaited(_downloadAndInstallUpdate());
+                            }
+                          },
+                    icon: Icon(
+                      readyToInstall ? Icons.install_mobile : Icons.download,
+                      size: 18,
+                    ),
+                    label: Text(readyToInstall ? 'Install' : 'Download'),
+                  ),
+                ],
+              );
+            },
+          );
+        },
+      );
+    } finally {
+      _updatePopupOpen = false;
     }
   }
 
