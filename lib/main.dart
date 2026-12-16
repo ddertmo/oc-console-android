@@ -291,6 +291,36 @@ List<({int number, String title})> visibleChatChannels(
   return options.first;
 }
 
+/// Slug for a spec: lowercase, non [a-z0-9] runs to '-', trimmed, max 40 chars.
+String slugify(String text) {
+  var s = text.toLowerCase().replaceAll(RegExp(r'[^a-z0-9]+'), '-');
+  s = s.replaceFirst(RegExp(r'^-+'), '').replaceFirst(RegExp(r'-+$'), '');
+  if (s.length > 40) s = s.substring(0, 40);
+  return s.isEmpty ? 'feature' : s;
+}
+
+/// Comment for a Kiro-style spec request (Spec mode).
+String buildSpecComment({required String text, required String buildSlug}) {
+  final slug = slugify(text);
+  final buffer = StringBuffer();
+  buffer.writeln('/oc');
+  if (buildSlug.isNotEmpty) buffer.writeln('Build repo: $buildSlug');
+  buffer.writeln(
+      'Create a Kiro-style spec for this feature (plan only, do NOT implement code yet): $text');
+  buffer.writeln();
+  buffer.writeln('Create ONLY these files (new files in this repo):');
+  buffer.writeln(
+      '- .kiro/specs/$slug/requirements.md — user stories + acceptance criteria (or bugfix.md with current/expected/unchanged behavior if this is a bug)');
+  buffer.writeln(
+      '- .kiro/specs/$slug/design.md — architecture, files to touch, data flow, risks, testing strategy');
+  buffer.writeln(
+      '- .kiro/specs/$slug/tasks.md — discrete ordered implementation tasks as checkboxes, each small and independently checkable');
+  buffer.writeln('End your summary with SPEC-READY and the spec folder path.');
+  buffer.writeln();
+  buffer.writeln('_Sent from OC Console on Android._');
+  return buffer.toString();
+}
+
 /// Builds the exact comment body sent by the app. Used by both [_send] and the
 /// live "what will be sent" preview so the preview can never drift from the
 /// real message. Pure: no uploads, no repo detection, no side effects.
@@ -1670,7 +1700,8 @@ class _ConsolePageState extends State<ConsolePage> {
   bool _buildOptionsLoading = false;
   bool _installingWorkflow = false;
   DateTime? _lastSync;
-  String _taskMode = 'task'; // 'task' (execute) or 'chat' (assistant Q&A)
+  String _taskMode = 'task'; // 'task' | 'chat' | 'spec'
+  String _specSlug = ''; // Kiro spec slug (set when a spec-mode task is sent)
   String _statusFilter = 'all'; // all | chat | task | runs | failed
   // CHATS chip filtering of WORKFLOW RUNS. null = all chats. Kept separate
   // from _issueNumber so filtering never disturbs the reply thread.
@@ -1841,6 +1872,7 @@ class _ConsolePageState extends State<ConsolePage> {
         : DateTime.tryParse(inboxSeenText);
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
+    _specSlug = prefs.getString('spec_slug') ?? '';
     _downloadedApkPath = prefs.getString('update_apk_path');
     _downloadedApkVersionCode = prefs.getInt('update_apk_version_code');
     _lastAutoShownUpdateCode = prefs.getInt('update_last_auto_shown_code');
@@ -1960,6 +1992,7 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setBool('auto_merge', _autoMerge);
     await prefs.setString('project_type', _projectType);
     await prefs.setString('task_mode', _taskMode);
+    await prefs.setString('spec_slug', _specSlug);
   }
 
   /// Applies [profile] to the build-tracking controllers and cached values.
@@ -3488,17 +3521,25 @@ class _ConsolePageState extends State<ConsolePage> {
 
       _setStatus('Sending task to OpenCode...');
       // Same helper as the preview: what you see is exactly what is sent.
-      final body = buildOutgoingComment(
-        text: task,
-        isChat: _taskMode == 'chat',
-        commandPrefix: _commandPrefix,
-        buildSlug: _buildSlug,
-        projectType: _projectType,
-        buildWorkflow: _workflowController.text.trim(),
-        releaseTag: _releaseTag,
-        apkAsset: _apkAsset,
-        imageUrls: imageUrls,
-      );
+      if (_taskMode == 'spec') {
+        _specSlug = slugify(task);
+        await _save();
+        _setStatus(
+            'Spec "$_specSlug" requested — waiting for .kiro/specs/$_specSlug/ files in $_buildSlug.');
+      }
+      final body = _taskMode == 'spec'
+          ? buildSpecComment(text: task, buildSlug: _buildSlug)
+          : buildOutgoingComment(
+              text: task,
+              isChat: _taskMode == 'chat',
+              commandPrefix: _commandPrefix,
+              buildSlug: _buildSlug,
+              projectType: _projectType,
+              buildWorkflow: _workflowController.text.trim(),
+              releaseTag: _releaseTag,
+              apkAsset: _apkAsset,
+              imageUrls: imageUrls,
+            );
 
       final res = await _authedPost(
         Uri.parse(
@@ -5074,6 +5115,7 @@ class _ConsolePageState extends State<ConsolePage> {
 
   Widget _buildComposer() {
     final isChat = _taskMode == 'chat';
+    final isSpec = _taskMode == 'spec';
     final channelOpts = _chatChannelOptions;
     final channelValue = channelOpts.any((o) => o.number == _issueNumber)
         ? _issueNumber
@@ -5087,13 +5129,15 @@ class _ConsolePageState extends State<ConsolePage> {
             Row(
               children: [
                 Icon(
-                  isChat ? Icons.chat_bubble_outline : Icons.edit_note,
+                  isChat
+                      ? Icons.chat_bubble_outline
+                      : (isSpec ? Icons.description : Icons.edit_note),
                   size: 20,
                   color: _accent,
                 ),
                 const SizedBox(width: 8),
                 Text(
-                  isChat ? 'Chat with assistant' : 'New task',
+                  isSpec ? 'New spec' : (isChat ? 'Chat with assistant' : 'New task'),
                   style: const TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.w700,
@@ -5113,6 +5157,11 @@ class _ConsolePageState extends State<ConsolePage> {
                   value: 'chat',
                   label: Text('Chat'),
                   icon: Icon(Icons.chat_bubble_outline, size: 16),
+                ),
+                ButtonSegment(
+                  value: 'spec',
+                  label: Text('Spec'),
+                  icon: Icon(Icons.description, size: 16),
                 ),
               ],
               selected: {_taskMode},
@@ -8129,6 +8178,11 @@ class _ConsolePageState extends State<ConsolePage> {
                   value: 'task',
                   label: Text('Task'),
                   icon: Icon(Icons.edit_note, size: 16),
+                ),
+                ButtonSegment(
+                  value: 'spec',
+                  label: Text('Spec'),
+                  icon: Icon(Icons.description, size: 16),
                 ),
               ],
               selected: {_taskMode},
