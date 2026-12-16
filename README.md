@@ -1,4 +1,3 @@
-<!-- console-lean-test -->
 # OC Console
 
 A small Android app for sending OpenCode tasks from your phone to the private
