@@ -228,6 +228,15 @@ String? formatUpdatePublishedAt(Map<String, dynamic> info) {
   return '${months[utc.month - 1]} ${utc.day}, ${utc.year} at $hh:$mm UTC';
 }
 
+/// Human-readable APK size for the update page. '' for missing/<=0 sizes so
+/// the UI omits the suffix instead of showing a misleading "0 B".
+String formatUpdateSizeLabel(int bytes) {
+  if (bytes <= 0) return '';
+  if (bytes < 1024) return '$bytes B';
+  if (bytes < 1024 * 1024) return '${(bytes / 1024).toStringAsFixed(1)} KB';
+  return '${(bytes / (1024 * 1024)).toStringAsFixed(1)} MB';
+}
+
 /// True when a previously downloaded APK can be reused for [remoteVersionCode]
 /// instead of downloading again. Requires a matching persisted version, an
 /// existing file, a matching size (when published) and a matching SHA-256.
@@ -2634,12 +2643,15 @@ class _ConsolePageState extends State<ConsolePage> {
     final released = info == null ? null : formatUpdatePublishedAt(info);
     final changes = info == null ? const <String>[] : updateChangesFromInfo(info);
     final available = _updateAvailable && info != null;
-    final latest = version.isEmpty
-        ? 'build ${info?['version_code'] ?? ''}'
-        : 'v$version';
+    final latestCode = int.tryParse('${info?['version_code'] ?? ''}') ?? 0;
+    final sizeLabel = info == null
+        ? ''
+        : formatUpdateSizeLabel(int.tryParse('${info['size'] ?? ''}') ?? 0);
+    final latestBase = version.isEmpty ? 'build $latestCode' : '$version ($latestCode)';
+    final latest = sizeLabel.isEmpty ? latestBase : '$latestBase · $sizeLabel';
     final installed = _installedVersionName.isEmpty
         ? 'build $_installedVersionCode'
-        : '$_installedVersionName (build $_installedVersionCode)';
+        : '$_installedVersionName ($_installedVersionCode)';
 
     return Scaffold(
       backgroundColor: _bg,
@@ -2660,41 +2672,69 @@ class _ConsolePageState extends State<ConsolePage> {
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Row(
-                children: [
-                  Icon(
-                    available ? Icons.system_update_alt : Icons.check_circle,
-                    color: _accent,
-                    size: 24,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      available
-                          ? (version.isEmpty
-                              ? "What's changed"
-                              : "What's changed — v$version")
-                          : "You're up to date",
+              Center(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Container(
+                      width: 88,
+                      height: 88,
+                      decoration: BoxDecoration(
+                        color: _card,
+                        borderRadius: BorderRadius.circular(22),
+                        border: Border.all(color: _border),
+                      ),
+                      child: Center(child: _githubMarkImage(size: 48)),
+                    ),
+                    const SizedBox(height: 16),
+                    const Text(
+                      'OC Console',
+                      style: TextStyle(
+                        fontSize: 28,
+                        fontWeight: FontWeight.w800,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 6),
+                    const Text(
+                      'OpenCode on your phone',
+                      style: TextStyle(color: _muted, fontSize: 14),
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 20),
+                    Text(
+                      available ? 'Update available' : "You're up to date",
                       style: const TextStyle(
                         fontSize: 20,
                         fontWeight: FontWeight.w800,
                       ),
+                      textAlign: TextAlign.center,
                     ),
-                  ),
-                ],
+                  ],
+                ),
               ),
               const SizedBox(height: 16),
-              _updateInfoRow('Installed', installed),
-              const SizedBox(height: 6),
-              _updateInfoRow('Latest', latest),
-              const SizedBox(height: 6),
-              _updateInfoRow('Released', released ?? 'Not available'),
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: _card,
+                  borderRadius: BorderRadius.circular(18),
+                  border: Border.all(color: _border),
+                ),
+                child: Column(
+                  children: [
+                    _updateInfoRow('Installed version', installed),
+                    const SizedBox(height: 12),
+                    _updateInfoRow('Latest version', latest),
+                    const SizedBox(height: 12),
+                    _updateInfoRow('Release date', released ?? 'Not available'),
+                  ],
+                ),
+              ),
               if (available) ...[
                 const SizedBox(height: 20),
-                const Divider(),
-                const SizedBox(height: 14),
                 const Text(
-                  "What's Changed",
+                  "What's changed",
                   style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
                 ),
                 const SizedBox(height: 10),
@@ -2730,13 +2770,14 @@ class _ConsolePageState extends State<ConsolePage> {
                 if (_downloadingUpdate) ...[
                   const SizedBox(height: 20),
                   LinearProgressIndicator(
+                    minHeight: 4,
                     value: _updateProgress <= 0 ? null : _updateProgress,
                     color: _accent,
                     backgroundColor: _border,
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    'Downloading ${(_updateProgress * 100).round()}%',
+                    'Downloading update... ${(_updateProgress * 100).round()}%',
                     style: const TextStyle(color: _muted, fontSize: 12.5),
                   ),
                 ],
@@ -2758,6 +2799,9 @@ class _ConsolePageState extends State<ConsolePage> {
                           ? Icons.install_mobile
                           : Icons.download,
                       size: 18,
+                    ),
+                    style: FilledButton.styleFrom(
+                      minimumSize: const Size.fromHeight(52),
                     ),
                     label: Text(
                       _downloadingUpdate
@@ -2781,7 +2825,7 @@ class _ConsolePageState extends State<ConsolePage> {
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         SizedBox(
-          width: 78,
+          width: 132,
           child: Text(
             label,
             style: const TextStyle(color: _muted, fontSize: 13),
