@@ -24,7 +24,9 @@ Toolchain: Flutter 3.50.2 stable, JDK 17.
   keystores/passwords or tokens.
 - **arm64-only split APK** published as `OC-Console.apk` in the rolling
   `apk-latest` release, plus `version.json`
-  `{version_name, version_code (= CI run number), apk, abi, sha256, size}`.
+  `{version_name, version_code (= CI run number), apk, abi, sha256, size,
+  published_at (UTC ISO), changes (commit subjects since previous last_sha),
+  last_sha}`.
 - **In-app updater contract**: check `version.json` → download with
   progress → verify SHA-256 (`lib/main.dart`) → native
   `oc_console/installer` channel re-verifies package name, newer
