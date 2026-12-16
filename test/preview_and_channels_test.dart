@@ -185,11 +185,19 @@ void main() {
   });
 
   group('working banner liveness', () {
-    ({String body, bool isMine}) row(String body, {bool isMine = false}) =>
-        (body: body, isMine: isMine);
+    final now = DateTime.utc(2026, 12, 13, 12, 0);
+    ({String body, bool isMine, DateTime? created}) row(
+      String body, {
+      bool isMine = false,
+      DateTime? created,
+    }) => (
+      body: body,
+      isMine: isMine,
+      created: created ?? now,
+    );
 
     test('true only for a newest bot ack', () {
-      expect(isLatestReplyWorking([row('Working on it…')]), isTrue);
+      expect(isLatestReplyWorking([row('Working on it…')], now: now), isTrue);
     });
 
     test('false when the newest bot reply is done or failed', () {
@@ -197,14 +205,14 @@ void main() {
         isLatestReplyWorking([
           row('✅ Done — merged'),
           row('Working on it…'),
-        ]),
+        ], now: now),
         isFalse,
       );
       expect(
         isLatestReplyWorking([
           row('❌ Failed to build'),
           row('Working on it…'),
-        ]),
+        ], now: now),
         isFalse,
       );
     });
@@ -214,9 +222,87 @@ void main() {
         isLatestReplyWorking([
           row('💬 all done, see the PR'),
           row('Working on it…'),
-        ]),
+        ], now: now),
         isFalse,
       );
+    });
+
+    test('a fresh ack is still working', () {
+      expect(
+        isLatestReplyWorking([
+          row(
+            'Working on it…',
+            created: now.subtract(const Duration(minutes: 5)),
+          ),
+        ], now: now),
+        isTrue,
+      );
+    });
+
+    test('an ack at 5h59m is still working', () {
+      expect(
+        isLatestReplyWorking([
+          row(
+            'Working on it…',
+            created: now.subtract(const Duration(hours: 5, minutes: 59)),
+          ),
+        ], now: now),
+        isTrue,
+      );
+    });
+
+    test('an ack at 6h01m is no longer working', () {
+      expect(
+        isLatestReplyWorking([
+          row(
+            'Working on it…',
+            created: now.subtract(const Duration(hours: 6, minutes: 1)),
+          ),
+        ], now: now),
+        isFalse,
+      );
+    });
+
+    test('a done reply after an ack is never working, at any age', () {
+      expect(
+        isLatestReplyWorking([
+          row('✅ Done — merged'),
+          row('Working on it…', created: now.subtract(const Duration(days: 2))),
+        ], now: now),
+        isFalse,
+      );
+    });
+  });
+
+  group('stale ack card label', () {
+    final now = DateTime.utc(2026, 12, 13, 12, 0);
+    ({String body, bool isMine, DateTime? created}) row(
+      String body, {
+      bool isMine = false,
+      DateTime? created,
+    }) => (
+      body: body,
+      isMine: isMine,
+      created: created ?? now,
+    );
+
+    test('a newest ack older than 6h with no result is stale', () {
+      final replies = [
+        row(
+          'Working on it…',
+          created: now.subtract(const Duration(hours: 6, minutes: 1)),
+        ),
+        row('/oc Fix it', isMine: true),
+      ];
+      expect(replyIsStaleAckAt(replies, 0, now: now), isTrue);
+    });
+
+    test('an ack with a newer result is not stale at any age', () {
+      final replies = [
+        row('✅ Done — merged'),
+        row('Working on it…', created: now.subtract(const Duration(days: 2))),
+      ];
+      expect(replyIsStaleAckAt(replies, 1, now: now), isFalse);
     });
   });
 }
