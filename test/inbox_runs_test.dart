@@ -461,4 +461,108 @@ void main() {
       );
     });
   });
+
+  group('friendlyRunTitle', () {
+    const console = 'ddertmo/opencode-console';
+    const rawMergeTitle =
+        'Merge opencode/task-4974 into main (auto-merge OC Console task ...)';
+    const runUrl =
+        'https://github.com/ddertmo/opencode-console/actions/runs/4974';
+
+    ({String body, bool isMine}) row(String body, {bool mine = false}) =>
+        (body: body, isMine: mine);
+
+    WorkflowRunInfo mergeRun({int id = 4974, String slug = console}) =>
+        WorkflowRunInfo(
+          id: id,
+          repoSlug: slug,
+          name: 'OC Console',
+          title: rawMergeTitle,
+        );
+
+    test('merge title + linked result summary becomes the headline', () {
+      final body = '✅ Done — merged\n\n'
+          'Summary: Fixed the update popup showing twice.\n\n'
+          'Changed files:\n- lib/main.dart\n\n'
+          'PR: https://github.com/ddertmo/oc-console-android/pull/99\n'
+          'Run: $runUrl';
+      expect(
+        friendlyRunTitle(mergeRun(), [row(body)]),
+        'Fixed the update popup showing twice',
+      );
+    });
+
+    test('ack-only body (run link, no Summary) keeps the raw title', () {
+      final ack = '⏳ Working on it...\nRun: $runUrl';
+      expect(friendlyRunTitle(mergeRun(), [row(ack)]), rawMergeTitle);
+    });
+
+    test('a result linking a different run id keeps the raw title', () {
+      final body = '✅ Done\nSummary: Unrelated change.\n'
+          'Run: https://github.com/ddertmo/opencode-console/actions/runs/12';
+      expect(friendlyRunTitle(mergeRun(), [row(body)]), rawMergeTitle);
+    });
+
+    test('a result linking a different repo keeps the raw title', () {
+      final body = '✅ Done\nSummary: Unrelated change.\n'
+          'Run: https://github.com/ddertmo/sonora/actions/runs/4974';
+      expect(friendlyRunTitle(mergeRun(), [row(body)]), rawMergeTitle);
+    });
+
+    test('ordinary titles are untouched even with a linked summary', () {
+      final body = '✅ Done\nSummary: Something else.\nRun: $runUrl';
+      final run = _runWithStatus(
+        console,
+        status: 'completed',
+        conclusion: 'success',
+      );
+      expect(friendlyRunTitle(run, [row(body)]), 'Build');
+    });
+
+    test('no replies keeps the raw title', () {
+      expect(friendlyRunTitle(mergeRun(), const []), rawMergeTitle);
+    });
+
+    test('own summary is ignored', () {
+      final body = '✅ Done\nSummary: My own note.\nRun: $runUrl';
+      expect(
+        friendlyRunTitle(mergeRun(), [row(body, mine: true)]),
+        rawMergeTitle,
+      );
+    });
+
+    test('newest matching body wins and markdown collapses to first sentence', () {
+      final ack = '⏳ Working on it...\nRun: $runUrl';
+      final result = '✅ Done\n\n**Summary:**\n'
+          '- Fixed **the update** bug with [the link](https://example.com).\n'
+          '- Added tests.\n\nChanged files:\n- lib/main.dart\n\nRun: $runUrl';
+      expect(
+        friendlyRunTitle(mergeRun(), [row(result), row(ack)]),
+        'Fixed the update bug with the link',
+      );
+    });
+
+    test('empty summary keeps the raw title', () {
+      final body = '✅ Done\nSummary:\n\nChanged files:\n- lib/main.dart\nRun: $runUrl';
+      expect(friendlyRunTitle(mergeRun(), [row(body)]), rawMergeTitle);
+    });
+
+    test('merge pattern and run slug are case-insensitive', () {
+      final run = mergeRun(slug: 'DDERTMO/OPENCODE-CONSOLE');
+      final title = 'MERGE opencode/task-4974 into main';
+      final body = '✅ Done\nsummary: Fixed a case issue.\nRun: $runUrl';
+      expect(
+        friendlyRunTitle(
+          WorkflowRunInfo(
+            id: run.id,
+            repoSlug: run.repoSlug,
+            name: run.name,
+            title: title,
+          ),
+          [row(body)],
+        ),
+        'Fixed a case issue',
+      );
+    });
+  });
 }

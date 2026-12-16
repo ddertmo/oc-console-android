@@ -91,4 +91,55 @@ void main() {
       expect(reuse(expected: 0, actual: 400), isTrue);
     });
   });
+
+  group('shouldAutoShowUpdatePage', () {
+    test('opens once for a newer, unseen version code', () {
+      expect(
+        shouldAutoShowUpdatePage(
+          remoteCode: 42,
+          currentCode: 40,
+          lastAutoShownCode: null,
+        ),
+        isTrue,
+      );
+    });
+
+    test('never auto-opens the same version code again', () {
+      expect(
+        shouldAutoShowUpdatePage(
+          remoteCode: 42,
+          currentCode: 40,
+          lastAutoShownCode: 42,
+        ),
+        isFalse,
+      );
+    });
+
+    test('does not open for an older, equal, or missing version code', () {
+      expect(
+        shouldAutoShowUpdatePage(
+          remoteCode: 40,
+          currentCode: 40,
+          lastAutoShownCode: null,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoShowUpdatePage(
+          remoteCode: 39,
+          currentCode: 40,
+          lastAutoShownCode: null,
+        ),
+        isFalse,
+      );
+      expect(
+        shouldAutoShowUpdatePage(
+          remoteCode: 0,
+          currentCode: 0,
+          lastAutoShownCode: null,
+        ),
+        isFalse,
+      );
+    });
+  });
 }
