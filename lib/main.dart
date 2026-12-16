@@ -7652,36 +7652,70 @@ class _ConsolePageState extends State<ConsolePage> {
           if (_status != null) ...[const SizedBox(height: 12), _buildStatus()],
           _buildUpdateBanner(),
           const SizedBox(height: 14),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
+          Row(
+            spacing: 6,
             children: [
-              for (final entry in const [
-                ('all', 'All'),
-                ('chat', 'Chat'),
-                ('task', 'Tasks'),
-                ('runs', 'Runs'),
-                ('failed', 'Failed'),
-              ])
-                ChoiceChip(
-                  label: Text(entry.$2),
-                  selected: _statusFilter == entry.$1,
-                  onSelected: (_) => setState(() {
-                    _statusFilter = entry.$1;
-                    // "All" resets every filter, including the chat chip.
-                    if (entry.$1 == 'all') _runChatFilter = null;
-                    // A filter change leaves bulk-selection mode.
-                    _selectionMode = false;
-                    _selectedReplyKeys.clear();
-                    _selectedRunKeys.clear();
-                  }),
-                ),
+              ChoiceChip(
+                label: const Text('Runs'),
+                selected: _statusFilter == 'runs',
+                onSelected: (_) => setState(() {
+                  _statusFilter = 'runs';
+                  _runChatFilter = null;
+                  _selectionMode = false;
+                  _selectedReplyKeys.clear();
+                  _selectedRunKeys.clear();
+                }),
+              ),
+              ChoiceChip(
+                label: const Text('Failed'),
+                selected: _statusFilter == 'failed',
+                onSelected: (_) => setState(() {
+                  _statusFilter = 'failed';
+                  _runChatFilter = null;
+                  _selectionMode = false;
+                  _selectedReplyKeys.clear();
+                  _selectedRunKeys.clear();
+                }),
+              ),
+              ChoiceChip(
+                label: const Text('Chat'),
+                selected: _statusFilter == 'chat',
+                onSelected: (_) => setState(() {
+                  _statusFilter = 'chat';
+                  _runChatFilter = null;
+                  _selectionMode = false;
+                  _selectedReplyKeys.clear();
+                  _selectedRunKeys.clear();
+                }),
+              ),
+              ChoiceChip(
+                label: const Text('Task'),
+                selected: _statusFilter == 'task',
+                onSelected: (_) => setState(() {
+                  _statusFilter = 'task';
+                  _runChatFilter = null;
+                  _selectionMode = false;
+                  _selectedReplyKeys.clear();
+                  _selectedRunKeys.clear();
+                }),
+              ),
+              ChoiceChip(
+                label: const Text('All'),
+                selected: _statusFilter == 'all',
+                onSelected: (_) => setState(() {
+                  _statusFilter = 'all';
+                  if (_runChatFilter != null) _runChatFilter = null;
+                  _selectionMode = false;
+                  _selectedReplyKeys.clear();
+                  _selectedRunKeys.clear();
+                }),
+              ),
             ],
           ),
           const SizedBox(height: 6),
           Row(
             children: [
-              Text(
+              const Text(
                 'Sort:',
                 style: TextStyle(
                   color: _muted,
@@ -7689,17 +7723,15 @@ class _ConsolePageState extends State<ConsolePage> {
                   fontWeight: FontWeight.w700,
                 ),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
               ChoiceChip(
                 label: const Text('New'),
-                tooltip: 'Current chat and unread items first',
                 selected: _inboxSort == 'new',
                 onSelected: (_) => _setInboxSort('new'),
               ),
-              const SizedBox(width: 8),
+              const SizedBox(width: 4),
               ChoiceChip(
                 label: const Text('All'),
-                tooltip: 'Everything, newest first',
                 selected: _inboxSort == 'all',
                 onSelected: (_) => _setInboxSort('all'),
               ),
