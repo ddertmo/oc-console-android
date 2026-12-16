@@ -195,7 +195,7 @@ String? extractTaskPrompt(String body) {
 }
 
 /// Human-readable change list from `version.json`. Tolerant of missing or
-/// wrong-typed fields so an older version.json never breaks the popup.
+/// wrong-typed fields so an older version.json never breaks the update page.
 List<String> updateChangesFromInfo(Map<String, dynamic> info) {
   final raw = info['changes'];
   final Iterable<dynamic> items;
@@ -213,7 +213,7 @@ List<String> updateChangesFromInfo(Map<String, dynamic> info) {
       .toList(growable: false);
 }
 
-/// Formats `published_at` (UTC ISO-8601) for the popup without `intl`.
+/// Formats `published_at` (UTC ISO-8601) for the update page without `intl`.
 /// Returns null for missing/unparseable values.
 String? formatUpdatePublishedAt(Map<String, dynamic> info) {
   final parsed = DateTime.tryParse((info['published_at'] ?? '').toString());
@@ -245,6 +245,19 @@ bool shouldReuseDownloadedApk({
       fileExists &&
       (expectedSize <= 0 || actualSize == expectedSize) &&
       shaMatches;
+}
+
+/// True when the silent launch check should auto-open the update page: a
+/// newer version exists and this exact code has not been auto-shown before.
+/// Pure helper (unit-testable).
+bool shouldAutoShowUpdatePage({
+  required int remoteCode,
+  required int currentCode,
+  int? lastAutoShownCode,
+}) {
+  return remoteCode > 0 &&
+      remoteCode > currentCode &&
+      remoteCode != lastAutoShownCode;
 }
 
 /// Chat channels (issues) still visible after local hides. Order is stable
@@ -958,6 +971,82 @@ String? runDeleteBlockReason(
   return (slug: match.group(1) ?? '', id: id);
 }
 
+final RegExp _mergeTaskTitlePattern = RegExp(
+  r'^Merge\s+opencode/task-\d+',
+  caseSensitive: false,
+);
+
+/// Readable title for an Inbox workflow run. A GitHub merge-task title (e.g.
+/// "Merge opencode/task-4974… (auto-merge …)") is replaced by the first
+/// sentence of the `Summary:` in the newest bot result comment that links this
+/// exact run. Every other title is returned unchanged. Pure helper.
+String friendlyRunTitle(
+  WorkflowRunInfo run,
+  Iterable<({String body, bool isMine})> replies,
+) {
+  final title = run.title.isNotEmpty ? run.title : run.name;
+  if (!_mergeTaskTitlePattern.hasMatch(title)) return title;
+
+  final links = RegExp(r'https://github\.com/[^\s)>\]]+/actions/runs/\d+');
+  final summaryLabel = RegExp(r'Summary\s*:', caseSensitive: false);
+  final sectionStop = RegExp(
+    r'^(changed\s+files|p(ull\s+)?r\b|run\s*:|#{1,6}\s)',
+    caseSensitive: false,
+  );
+
+  for (final reply in replies) {
+    if (reply.isMine) continue;
+    final body = reply.body;
+
+    // The comment must link this exact run (slug compared case-insensitively).
+    var linked = false;
+    for (final match in links.allMatches(body)) {
+      final parsed = parseWorkflowRunUrl(match.group(0) ?? '');
+      if (parsed == null) continue;
+      if (parsed.id == run.id &&
+          parsed.slug.toLowerCase() == run.repoSlug.toLowerCase()) {
+        linked = true;
+        break;
+      }
+    }
+    if (!linked) continue;
+
+    // An ack links the run too, but only a result carries a Summary label.
+    final label = summaryLabel.firstMatch(body);
+    if (label == null) continue;
+
+    final parts = <String>[];
+    for (final rawLine in body.substring(label.end).trimLeft().split('\n')) {
+      final line = rawLine.trim();
+      if (line.isEmpty || sectionStop.hasMatch(line)) break;
+      parts.add(line);
+    }
+    if (parts.isEmpty) continue;
+
+    var headline = parts
+        .join(' ')
+        .replaceAllMapped(
+          RegExp(r'\[([^\]]+)\]\([^)]+\)'),
+          (m) => m.group(1) ?? '',
+        )
+        .replaceAll(RegExp(r'https?://\S+'), '')
+        .replaceAll('**', '')
+        .replaceAll('`', '')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    // Strip heading/bullet decoration after whitespace has collapsed, so a
+    // stray "**" line before the bullet cannot leave the "- " in place.
+    headline = headline.replaceAll(RegExp(r'^#{1,6}\s*|^[-*]\s+'), '').trim();
+    final sentenceEnd = RegExp(r'[.!?](?=\s|$)').firstMatch(headline);
+    if (sentenceEnd != null) {
+      headline = headline.substring(0, sentenceEnd.end);
+    }
+    headline = headline.replaceAll(RegExp(r'[.!?,;:\s]+$'), '').trim();
+    if (headline.isNotEmpty) return headline;
+  }
+  return title;
+}
+
 class RunStepInfo {
   const RunStepInfo({required this.name, this.status = '', this.conclusion});
 
@@ -1538,10 +1627,18 @@ class _ConsolePageState extends State<ConsolePage> {
   double _updateProgress = 0;
   String? _updateError;
   // Verified APK kept on disk so a second Download tap reuses it instead of
-  // fetching again. Guard against showing the what's-changed popup twice.
+  // fetching again.
   String? _downloadedApkPath;
   int? _downloadedApkVersionCode;
-  bool _updatePopupOpen = false;
+
+  // Full-screen update page (no dialogs/popups).
+  bool _updateAvailable = false;
+  String _installedVersionName = '';
+  int _installedVersionCode = 0;
+  int? _lastAutoShownUpdateCode;
+  bool _updateReadyToInstall = false;
+  bool _updatePageOpen = false;
+  StateSetter? _updatePageSetState;
 
   // Project-type presets + fetched dropdown options (Menu tab).
   String _projectType = 'android';
@@ -1647,6 +1744,15 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
+  /// Remembers the version whose update page was already auto-opened so a
+  /// silent launch check never interrupts the user with the same version again.
+  Future<void> _persistLastAutoShownUpdateCode(int code) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt('update_last_auto_shown_code', code);
+    } catch (_) {}
+  }
+
   Future<void> _clearDownloadedUpdate() async {
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -1728,6 +1834,7 @@ class _ConsolePageState extends State<ConsolePage> {
     _taskMode = prefs.getString('task_mode') ?? 'task';
     _downloadedApkPath = prefs.getString('update_apk_path');
     _downloadedApkVersionCode = prefs.getInt('update_apk_version_code');
+    _lastAutoShownUpdateCode = prefs.getInt('update_last_auto_shown_code');
     _hiddenIds.addAll(
       (prefs.getStringList('hidden_comment_ids') ?? [])
           .map(int.tryParse)
@@ -2237,12 +2344,14 @@ class _ConsolePageState extends State<ConsolePage> {
     }
   }
 
-  Future<int> _currentVersionCode() async {
+  Future<void> _loadInstalledVersion() async {
     try {
       final info = await PackageInfo.fromPlatform();
-      return int.tryParse(info.buildNumber) ?? 0;
+      _installedVersionName = info.version;
+      _installedVersionCode = int.tryParse(info.buildNumber) ?? 0;
     } catch (_) {
-      return 0;
+      _installedVersionName = '';
+      _installedVersionCode = 0;
     }
   }
 
@@ -2269,28 +2378,27 @@ class _ConsolePageState extends State<ConsolePage> {
       }
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       final remoteCode = int.tryParse('${data['version_code'] ?? ''}') ?? 0;
-      final currentCode = await _currentVersionCode();
-      if (remoteCode > currentCode) {
-        if (mounted) {
-          setState(() {
-            _updateInfo = data;
-            // A fresh manual check always re-shows the banner (e.g. on the
-            // Inbox), even if it was dismissed earlier in this session.
-            _updateDismissed = false;
-          });
-        }
-        if (mounted) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            if (mounted) unawaited(_showUpdatePopup(readyToInstall: false));
-          });
-        }
-        if (manual) {
-          _setStatus('Update available.');
-          _showMessage('Update available.');
-        }
-      } else if (manual) {
-        _setStatus('You are up to date.');
-        _showMessage('You are up to date (versionCode $currentCode).');
+      await _loadInstalledVersion();
+      if (!mounted) return;
+      final available = remoteCode > 0 && remoteCode > _installedVersionCode;
+      setState(() {
+        _updateInfo = data;
+        _updateAvailable = available;
+        // A fresh check always re-shows the banner (e.g. on the Inbox), even
+        // if it was dismissed earlier in this session.
+        if (available) _updateDismissed = false;
+      });
+      if (!available) {
+        if (manual) unawaited(_openUpdatePage());
+        return;
+      }
+      final autoShow = shouldAutoShowUpdatePage(
+        remoteCode: remoteCode,
+        currentCode: _installedVersionCode,
+        lastAutoShownCode: _lastAutoShownUpdateCode,
+      );
+      if (manual || autoShow) {
+        unawaited(_openUpdatePage());
       }
     } catch (e, stack) {
       AppLog.logError('checkForUpdate', e, stack);
@@ -2352,8 +2460,9 @@ class _ConsolePageState extends State<ConsolePage> {
     return null;
   }
 
-  /// Downloads+verifies the update, then shows the Install popup. Opening the
-  /// system installer is a separate, explicit tap (see [_tryOpenInstaller]).
+  /// Downloads+verifies the update, then marks it ready to install on the
+  /// update page. Opening the system installer is a separate, explicit tap
+  /// (see [_tryOpenInstaller]).
   Future<void> _downloadAndInstallUpdate() async {
     final info = _updateInfo;
     if (_downloadingUpdate || info == null) return;
@@ -2361,11 +2470,14 @@ class _ConsolePageState extends State<ConsolePage> {
     // A verified file for this version already exists — skip the network.
     final reused = await _verifiedDownloadedUpdateFile(info);
     if (reused != null) {
-      _showInstallPopupNextFrame();
+      _setUpdateState(() {
+        _updateReadyToInstall = true;
+        _updateError = null;
+      });
       return;
     }
 
-    setState(() {
+    _setUpdateState(() {
       _downloadingUpdate = true;
       _updateProgress = 0;
       _updateError = null;
@@ -2395,7 +2507,7 @@ class _ConsolePageState extends State<ConsolePage> {
         final percent = (received * 100 ~/ total).clamp(0, 100);
         if (percent != lastPercent && mounted) {
           lastPercent = percent;
-          setState(() => _updateProgress = percent / 100);
+          _setUpdateState(() => _updateProgress = percent / 100);
         }
       }
       await sink.close();
@@ -2419,18 +2531,20 @@ class _ConsolePageState extends State<ConsolePage> {
       _downloadedApkPath = file.path;
       _downloadedApkVersionCode = code;
       if (mounted) {
-        setState(() => _updateError = null);
-        _showInstallPopupNextFrame();
+        _setUpdateState(() {
+          _updateReadyToInstall = true;
+          _updateError = null;
+        });
       }
     } catch (e, stack) {
       AppLog.logError('updateDownload', e, stack);
       if (mounted) {
-        setState(() => _updateError = 'Update failed: $e');
+        _setUpdateState(() => _updateError = 'Update failed: $e');
       }
       _showMessage('Update failed: $e', error: true);
     } finally {
       client?.close();
-      if (mounted) setState(() => _downloadingUpdate = false);
+      if (mounted) _setUpdateState(() => _downloadingUpdate = false);
     }
   }
 
@@ -2441,7 +2555,7 @@ class _ConsolePageState extends State<ConsolePage> {
     final path = _downloadedApkPath;
     if (path == null || path.isEmpty) {
       const msg = 'No downloaded update found. Tap Download to try again.';
-      if (mounted) setState(() => _updateError = msg);
+      _setUpdateState(() => _updateError = msg);
       return msg;
     }
     try {
@@ -2450,161 +2564,239 @@ class _ConsolePageState extends State<ConsolePage> {
       });
       if (ok == true) {
         _setStatus('Installer opened. Tap Install to finish updating.');
+        _setUpdateState(() => _updateError = null);
         return null;
       }
       throw Exception('installer did not open');
     } catch (e) {
       final msg = 'Could not open the installer: $e\n'
           'Your download is saved — tap Install again.';
-      if (mounted) setState(() => _updateError = msg);
+      _setUpdateState(() => _updateError = msg);
       return msg;
     }
   }
 
-  /// Defers the Install popup a frame so the popup that triggered the
-  /// download (or reuse) has fully closed and reset its guard first.
-  void _showInstallPopupNextFrame() {
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_showUpdatePopup(readyToInstall: true));
-    });
+  /// Rebuilds the update page (when open) as well as this page's own state so
+  /// download progress and errors show up live on the dedicated screen.
+  void _setUpdateState(void Function() fn) {
+    if (mounted) setState(fn);
+    if (!_updatePageOpen) return;
+    final setter = _updatePageSetState;
+    if (setter == null) return;
+    // The page may have closed mid-download; a stale setter would throw.
+    try {
+      setter(() {});
+    } catch (_) {}
   }
 
-  /// The single what's-changed popup, used for both states: `Download`
-  /// when an update is available, `Install` once a verified file is saved.
-  /// No release/browser links are shown — everything happens in-app.
-  Future<void> _showUpdatePopup({required bool readyToInstall}) async {
+  /// Opens the dedicated full-screen update page. A saved APK is verified
+  /// (size + SHA-256) before it is offered as "Install" — never re-downloaded.
+  Future<void> _openUpdatePage() async {
     final info = _updateInfo;
-    if (!mounted || _updatePopupOpen || info == null) return;
-    _updatePopupOpen = true;
-    final navigator = Navigator.of(context);
+    if (info == null || _updatePageOpen || !mounted) return;
+    _updatePageOpen = true;
+    if (_updateAvailable) {
+      // Persist at open time: even if the app dies mid-page, this code is
+      // never auto-shown again.
+      final remoteCode = int.tryParse('${info['version_code'] ?? ''}') ?? 0;
+      _lastAutoShownUpdateCode = remoteCode;
+      unawaited(_persistLastAutoShownUpdateCode(remoteCode));
+      final reused = await _verifiedDownloadedUpdateFile(info);
+      if (!mounted) {
+        _updatePageOpen = false;
+        return;
+      }
+      _updateReadyToInstall = reused != null;
+      _updateError = null;
+    } else {
+      _updateReadyToInstall = false;
+    }
     try {
-      final version = (info['version_name'] ?? '').toString();
-      final released = formatUpdatePublishedAt(info);
-      final changes = updateChangesFromInfo(info);
-      var popupError = _updateError;
-      var busy = false;
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute<void>(
+          builder: (_) => StatefulBuilder(
+            builder: (ctx, setPageState) {
+              _updatePageSetState = setPageState;
+              return _buildUpdatePage(ctx);
+            },
+          ),
+        ),
+      );
+    } finally {
+      _updatePageOpen = false;
+      _updatePageSetState = null;
+    }
+  }
 
-      await showDialog<void>(
-        context: context,
-        barrierDismissible: false,
-        builder: (dialogContext) {
-          return StatefulBuilder(
-            builder: (ctx, setDialogState) {
-              return AlertDialog(
-                backgroundColor: _card,
-                title: Row(
-                  children: [
-                    const Icon(Icons.system_update_alt, color: _accent, size: 22),
-                    const SizedBox(width: 10),
-                    Expanded(
+  Widget _buildUpdatePage(BuildContext ctx) {
+    final info = _updateInfo;
+    final version = (info?['version_name'] ?? '').toString();
+    final released = info == null ? null : formatUpdatePublishedAt(info);
+    final changes = info == null ? const <String>[] : updateChangesFromInfo(info);
+    final available = _updateAvailable && info != null;
+    final latest = version.isEmpty
+        ? 'build ${info?['version_code'] ?? ''}'
+        : 'v$version';
+    final installed = _installedVersionName.isEmpty
+        ? 'build $_installedVersionCode'
+        : '$_installedVersionName (build $_installedVersionCode)';
+
+    return Scaffold(
+      backgroundColor: _bg,
+      appBar: AppBar(
+        backgroundColor: _card,
+        foregroundColor: _text,
+        elevation: 0,
+        leading: IconButton(
+          tooltip: 'Back',
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () => Navigator.of(ctx).pop(),
+        ),
+        title: const Text('Update'),
+      ),
+      body: SafeArea(
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.fromLTRB(20, 20, 20, 32),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  Icon(
+                    available ? Icons.system_update_alt : Icons.check_circle,
+                    color: _accent,
+                    size: 24,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      available
+                          ? (version.isEmpty
+                              ? "What's changed"
+                              : "What's changed — v$version")
+                          : "You're up to date",
+                      style: const TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.w800,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 16),
+              _updateInfoRow('Installed', installed),
+              const SizedBox(height: 6),
+              _updateInfoRow('Latest', latest),
+              const SizedBox(height: 6),
+              _updateInfoRow('Released', released ?? 'Not available'),
+              if (available) ...[
+                const SizedBox(height: 20),
+                const Divider(),
+                const SizedBox(height: 14),
+                const Text(
+                  "What's Changed",
+                  style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 10),
+                if (changes.isEmpty)
+                  const Text(
+                    '• Bug fixes and improvements.',
+                    style: TextStyle(
+                      color: _text,
+                      fontSize: 13.5,
+                      height: 1.5,
+                    ),
+                  )
+                else
+                  for (final change in changes)
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 6),
                       child: Text(
-                        version.isEmpty
-                            ? "What's changed"
-                            : "What's changed — v$version",
+                        '• $change',
                         style: const TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
+                          color: _text,
+                          fontSize: 13.5,
+                          height: 1.5,
                         ),
                       ),
                     ),
-                  ],
-                ),
-                content: SizedBox(
-                  width: double.maxFinite,
-                  child: SingleChildScrollView(
-                    child: Column(
-                      mainAxisSize: MainAxisSize.min,
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        if (released != null)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 12),
-                            child: Text(
-                              'Released $released',
-                              style: const TextStyle(
-                                color: _muted,
-                                fontSize: 12.5,
-                              ),
-                            ),
-                          ),
-                        if (changes.isEmpty)
-                          const Text(
-                            '• Bug fixes and improvements.',
-                            style: TextStyle(
-                              color: _text,
-                              fontSize: 13.5,
-                              height: 1.5,
-                            ),
-                          )
-                        else
-                          for (final change in changes)
-                            Padding(
-                              padding: const EdgeInsets.only(bottom: 6),
-                              child: Text(
-                                '• $change',
-                                style: const TextStyle(
-                                  color: _text,
-                                  fontSize: 13.5,
-                                  height: 1.5,
-                                ),
-                              ),
-                            ),
-                        if (popupError != null) ...[
-                          const SizedBox(height: 12),
-                          SelectableText(
-                            popupError!,
-                            style: const TextStyle(color: _red, fontSize: 12.5),
-                          ),
-                        ],
-                      ],
-                    ),
+                if (_updateError != null) ...[
+                  const SizedBox(height: 14),
+                  SelectableText(
+                    _updateError!,
+                    style: const TextStyle(color: _red, fontSize: 12.5),
                   ),
-                ),
-                actions: [
-                  TextButton(
-                    onPressed: busy ? null : () => navigator.pop(),
-                    child: const Text('Later'),
+                ],
+                if (_downloadingUpdate) ...[
+                  const SizedBox(height: 20),
+                  LinearProgressIndicator(
+                    value: _updateProgress <= 0 ? null : _updateProgress,
+                    color: _accent,
+                    backgroundColor: _border,
                   ),
-                  FilledButton.icon(
-                    onPressed: busy
+                  const SizedBox(height: 6),
+                  Text(
+                    'Downloading ${(_updateProgress * 100).round()}%',
+                    style: const TextStyle(color: _muted, fontSize: 12.5),
+                  ),
+                ],
+                const SizedBox(height: 20),
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _downloadingUpdate
                         ? null
                         : () async {
-                            if (readyToInstall) {
-                              setDialogState(() => busy = true);
-                              final err = await _tryOpenInstaller();
-                              if (err == null) {
-                                navigator.pop();
-                              } else if (ctx.mounted) {
-                                setDialogState(() {
-                                  popupError = err;
-                                  busy = false;
-                                });
-                              }
+                            if (_updateReadyToInstall) {
+                              await _tryOpenInstaller();
                             } else {
-                              navigator.pop();
                               unawaited(_downloadAndInstallUpdate());
                             }
                           },
                     icon: Icon(
-                      readyToInstall ? Icons.install_mobile : Icons.download,
+                      _updateReadyToInstall
+                          ? Icons.install_mobile
+                          : Icons.download,
                       size: 18,
                     ),
-                    label: Text(readyToInstall ? 'Install' : 'Download'),
+                    label: Text(
+                      _downloadingUpdate
+                          ? 'Downloading…'
+                          : _updateReadyToInstall
+                          ? (_updateError == null ? 'Install' : 'Install again')
+                          : 'Download',
+                    ),
                   ),
-                ],
-              );
-            },
-          );
-        },
-      );
-    } finally {
-      _updatePopupOpen = false;
-    }
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _updateInfoRow(String label, String value) {
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        SizedBox(
+          width: 78,
+          child: Text(
+            label,
+            style: const TextStyle(color: _muted, fontSize: 13),
+          ),
+        ),
+        Expanded(child: Text(value, style: const TextStyle(fontSize: 13))),
+      ],
+    );
   }
 
   Widget _buildUpdateBanner() {
     final info = _updateInfo;
-    if (info == null || _updateDismissed) return const SizedBox.shrink();
+    if (info == null || !_updateAvailable || _updateDismissed) {
+      return const SizedBox.shrink();
+    }
     final name = (info['version_name'] ?? '').toString();
     return Padding(
       padding: const EdgeInsets.only(bottom: 14),
@@ -2636,43 +2828,23 @@ class _ConsolePageState extends State<ConsolePage> {
                 IconButton(
                   tooltip: 'Later',
                   visualDensity: VisualDensity.compact,
-                  onPressed: _downloadingUpdate
-                      ? null
-                      : () => setState(() => _updateDismissed = true),
+                  onPressed: () => setState(() => _updateDismissed = true),
                   icon: const Icon(Icons.close, size: 18, color: _muted),
                 ),
               ],
             ),
+            const SizedBox(height: 8),
             const Text(
-              'Tap Update to download and install right here. '
+              'See what changed and install right here. '
               'Your token and history stay.',
               style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
             ),
-            if (_updateError != null) ...[
-              const SizedBox(height: 8),
-              SelectableText(
-                _updateError!,
-                style: const TextStyle(color: _red, fontSize: 12),
-              ),
-            ],
             const SizedBox(height: 10),
-            if (_downloadingUpdate) ...[
-              LinearProgressIndicator(
-                value: _updateProgress <= 0 ? null : _updateProgress,
-                color: _accent,
-                backgroundColor: _border,
-              ),
-              const SizedBox(height: 6),
-              Text(
-                'Downloading ${(_updateProgress * 100).round()}%',
-                style: const TextStyle(color: _muted, fontSize: 12),
-              ),
-            ] else
-              FilledButton.icon(
-                onPressed: _downloadAndInstallUpdate,
-                icon: const Icon(Icons.download, size: 18),
-                label: const Text('Update now'),
-              ),
+            FilledButton.icon(
+              onPressed: () => unawaited(_openUpdatePage()),
+              icon: const Icon(Icons.system_update_alt, size: 18),
+              label: const Text('View update'),
+            ),
           ],
         ),
       ),
@@ -3976,6 +4148,10 @@ class _ConsolePageState extends State<ConsolePage> {
   /// stalled request can no longer leave the user staring at a spinner.
   Future<void> _showRunDetail(WorkflowRunInfo run) async {
     if (!mounted) return;
+    final title = friendlyRunTitle(
+      run,
+      _replies.map((r) => (body: r.body, isMine: r.isMine)),
+    );
     List<RunJobInfo>? lastGoodJobs = _runJobsCache[run.key];
     Future<List<RunJobInfo>> jobsFuture = _fetchRunJobs(run);
     final color = _statusColor(run.status, run.conclusion);
@@ -4013,7 +4189,7 @@ class _ConsolePageState extends State<ConsolePage> {
                     const SizedBox(width: 8),
                     Expanded(
                       child: Text(
-                        run.title.isEmpty ? run.name : run.title,
+                        title,
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w800,
@@ -7658,7 +7834,10 @@ class _ConsolePageState extends State<ConsolePage> {
     List<String> orderedKeys = const <String>[],
   }) {
     final color = _statusColor(run.status, run.conclusion);
-    final title = run.title.isNotEmpty ? run.title : run.name;
+    final title = friendlyRunTitle(
+      run,
+      _replies.map((r) => (body: r.body, isMine: r.isMine)),
+    );
     final key = run.key;
     // Bookmarked and running runs never enter selection; only completed,
     // visible runs in [orderedKeys] get a card key and can be range-selected.
