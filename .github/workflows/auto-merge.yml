@@ -1,0 +1,22 @@
+name: Auto-merge PRs
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  auto-merge:
+    if: github.event.pull_request.draft == false
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enable auto-merge (or merge now)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # Enable auto-merge so it merges when checks pass; fall back to merging now.
+          gh pr merge --auto --merge "$PR_URL" || gh pr merge --merge "$PR_URL" || true
