@@ -303,7 +303,7 @@ String slugify(String text) {
 String buildSpecComment({required String text, required String buildSlug}) {
   final slug = slugify(text);
   final buffer = StringBuffer();
-  buffer.writeln('/oc');
+  buffer.writeln('/oc ');
   if (buildSlug.isNotEmpty) buffer.writeln('Build repo: $buildSlug');
   buffer.writeln(
       'Create a Kiro-style spec for this feature (plan only, do NOT implement code yet): $text');
