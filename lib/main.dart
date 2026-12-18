@@ -345,6 +345,148 @@ String buildOutgoingComment({
   return buffer.toString();
 }
 
+/// Trims trailing slashes from a server base URL.
+String _trimTrailingSlash(String url) {
+  var s = url.trim();
+  while (s.endsWith('/')) {
+    s = s.substring(0, s.length - 1);
+  }
+  return s;
+}
+
+/// Parses a pasted OpenCode pairing credential into (baseUrl, code).
+///
+/// Accepts both printed forms of `opencode pair`:
+/// - the link line: `https://<host>/auth/connect/<code>`
+/// - the QR payload JSON: `{"code":"...","urls":["https://..."]}`
+///   (first non-loopback URL wins, matching the CLI's QR choice).
+/// Returns null when neither form is found.
+({String baseUrl, String code})? parseRemotePairLink(String input) {
+  final text = input.trim();
+  if (text.isEmpty) return null;
+  if (text.startsWith('{')) {
+    try {
+      final decoded = jsonDecode(text);
+      if (decoded is Map) {
+        final code = (decoded['code'] ?? '').toString();
+        final urls = decoded['urls'];
+        if (code.isNotEmpty && urls is List && urls.isNotEmpty) {
+          String? chosen;
+          String? fallback;
+          for (final u in urls) {
+            final s = u.toString().trim();
+            if (s.isEmpty) continue;
+            fallback ??= s;
+            final host = Uri.tryParse(s)?.host ?? '';
+            if (host != 'localhost' && host != '127.0.0.1' && host != '::1') {
+              chosen = s;
+              break;
+            }
+          }
+          final picked = chosen ?? fallback;
+          if (picked != null) {
+            return (baseUrl: _trimTrailingSlash(picked), code: code);
+          }
+        }
+      }
+    } catch (_) {
+      return null;
+    }
+    return null;
+  }
+  final match =
+      RegExp(r'(https?://[^\s]+?)/auth/connect/([A-Za-z0-9_\-\.]+)')
+          .firstMatch(text);
+  if (match == null) return null;
+  return (
+    baseUrl: _trimTrailingSlash(match.group(1)!),
+    code: match.group(2)!,
+  );
+}
+
+/// Basic-auth header for the OpenCode v2 API: user `opencode`, password is
+/// the server password or the token redeemed from a pairing code.
+String remoteBasicAuthHeader(String token) =>
+    'Basic ${base64Encode(utf8.encode('opencode:$token'))}';
+
+/// Sessions from `GET /api/session` (`{data: [...]}`), newest first.
+List<({String id, String title, int updatedMs, String directory})>
+parseRemoteSessions(dynamic decoded) {
+  final out = <({String id, String title, int updatedMs, String directory})>[];
+  if (decoded is! Map) return out;
+  final data = decoded['data'];
+  if (data is! List) return out;
+  for (final entry in data) {
+    if (entry is! Map) continue;
+    final id = (entry['id'] ?? '').toString();
+    if (id.isEmpty) continue;
+    final title = (entry['title'] ?? '').toString().trim();
+    final time = entry['time'];
+    final updatedMs = time is Map ? (time['updated'] as num?)?.toInt() ?? 0 : 0;
+    final location = entry['location'];
+    final directory =
+        location is Map ? (location['directory'] ?? '').toString() : '';
+    out.add((
+      id: id,
+      title: title.isEmpty ? 'Untitled session' : title,
+      updatedMs: updatedMs,
+      directory: directory,
+    ));
+  }
+  out.sort((a, b) => b.updatedMs.compareTo(a.updatedMs));
+  return out;
+}
+
+/// Display messages (oldest first) from `GET /api/session/{id}/message`.
+/// The API returns newest-first; user messages carry `text`, assistant
+/// messages carry text parts in `content`.
+List<({bool mine, String text})> parseRemoteMessages(dynamic decoded) {
+  final out = <({bool mine, String text})>[];
+  if (decoded is! Map) return out;
+  final data = decoded['data'];
+  if (data is! List) return out;
+  for (final entry in data.reversed) {
+    if (entry is! Map) continue;
+    final type = (entry['type'] ?? '').toString();
+    if (type == 'user') {
+      final text = (entry['text'] ?? '').toString();
+      if (text.trim().isNotEmpty) out.add((mine: true, text: text));
+    } else if (type == 'assistant') {
+      final buffer = StringBuffer();
+      final content = entry['content'];
+      if (content is List) {
+        for (final part in content) {
+          if (part is Map && part['type'] == 'text') {
+            buffer.write((part['text'] ?? '').toString());
+          }
+        }
+      }
+      final text = buffer.toString().trim();
+      if (text.isNotEmpty) out.add((mine: false, text: text));
+    }
+  }
+  return out;
+}
+
+/// Id of the newest completed assistant message (its `time.completed` is
+/// set), or '' when none has completed yet. Used to detect a finished
+/// reply while polling after sending a prompt.
+String remoteCompletedAssistantId(dynamic decoded) {
+  if (decoded is! Map) return '';
+  final data = decoded['data'];
+  if (data is! List) return '';
+  for (final entry in data) {
+    if (entry is! Map) continue;
+    if (entry['type'] != 'assistant') continue;
+    final time = entry['time'];
+    if (time is Map && time['completed'] != null) {
+      return (entry['id'] ?? '').toString();
+    }
+  }
+  return '';
+}
+
+
 /// Finds an explicit `Build repo: owner/name` mention in free text.
 /// Returns the slug exactly as written, or null.
 String? detectExplicitBuildRepo(String text) {
@@ -1518,10 +1660,420 @@ class ConsolePage extends StatefulWidget {
   State<ConsolePage> createState() => _ConsolePageState();
 }
 
+/// Live chat with a paired remote OpenCode server (the user's rented
+/// VM, paired from Profile via a one-time `opencode pair` link).
+/// Sessions run on the VM (`/api/session`), so the conversation keeps
+/// its memory in that session until the VM/server wipes it; prompts
+/// and models never leave the VM. GitHub task/chat flows are untouched.
+class RemoteChatPage extends StatefulWidget {
+  const RemoteChatPage({
+    super.key,
+    required this.url,
+    required this.token,
+    this.onStopWipe,
+  });
+
+  final String url;
+  final String token;
+
+  /// Called on Stop so the owner can also end the GitHub chat session
+  /// (/stop), which wipes the tunnel + session on the workflow VM.
+  final VoidCallback? onStopWipe;
+
+  @override
+  State<RemoteChatPage> createState() => _RemoteChatPageState();
+}
+
+class _RemoteChatPageState extends State<RemoteChatPage> {
+  final _input = TextEditingController();
+  List<({String id, String title, int updatedMs, String directory})>
+      _sessions = [];
+  String _sessionId = '';
+  List<({bool mine, String text})> _messages = [];
+  bool _loading = false;
+  bool _sending = false;
+  String _lastCompletedId = '';
+  String _note = '';
+  int _sendGen = 0;
+
+  Map<String, String> get _headers => {
+        'Authorization': remoteBasicAuthHeader(widget.token),
+        'Content-Type': 'application/json',
+      };
+
+  Uri _uri(String path) => Uri.parse('${widget.url}$path');
+
+  @override
+  void initState() {
+    super.initState();
+    _loadSessions();
+  }
+
+  @override
+  void dispose() {
+    _sendGen++;
+    _input.dispose();
+    super.dispose();
+  }
+
+  void _say(String text) {
+    if (!mounted) return;
+    setState(() => _note = text);
+  }
+
+  Future<void> _loadSessions() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http
+          .get(_uri('/api/session'), headers: _headers)
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) {
+        throw Exception('session list failed (${res.statusCode})');
+      }
+      final sessions = parseRemoteSessions(jsonDecode(res.body));
+      if (!mounted) return;
+      setState(() => _sessions = sessions);
+      if (_sessionId.isEmpty && sessions.isNotEmpty) {
+        await _selectSession(sessions.first.id, quiet: true);
+      } else if (_sessionId.isNotEmpty) {
+        await _loadMessages();
+      }
+    } catch (e) {
+      _say('Could not reach your VM: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _selectSession(String id, {bool quiet = false}) async {
+    if (!mounted) return;
+    setState(() {
+      _sessionId = id;
+      _messages = [];
+      _lastCompletedId = '';
+      _sendGen++;
+      _sending = false;
+    });
+    await _loadMessages();
+    if (!quiet) _say('');
+  }
+
+  Future<bool> _loadMessages({String? completedAfter}) async {
+    if (_sessionId.isEmpty) return false;
+    final res = await http
+        .get(_uri('/api/session/$_sessionId/message'), headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) {
+      throw Exception('messages failed (${res.statusCode})');
+    }
+    final decoded = jsonDecode(res.body);
+    final completedId = remoteCompletedAssistantId(decoded);
+    if (!mounted) return false;
+    setState(() {
+      _messages = parseRemoteMessages(decoded);
+      _lastCompletedId = completedId;
+    });
+    return completedAfter != null &&
+        completedId.isNotEmpty &&
+        completedId != completedAfter;
+  }
+
+  Future<void> _newSession() async {
+    setState(() => _loading = true);
+    try {
+      final res = await http
+          .post(
+            _uri('/api/session'),
+            headers: _headers,
+            body: jsonEncode({'title': 'OC Console chat'}),
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw Exception('new session failed (${res.statusCode})');
+      }
+      final decoded = jsonDecode(res.body);
+      final data = decoded is Map ? decoded['data'] : null;
+      final id = data is Map ? (data['id'] ?? '').toString() : '';
+      if (id.isEmpty) throw Exception('VM did not return a session id');
+      await _loadSessions();
+      await _selectSession(id, quiet: true);
+      _say('New remote session started on your VM.');
+    } catch (e) {
+      _say('Could not start a session: $e');
+    } finally {
+      if (mounted) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _send() async {
+    final text = _input.text.trim();
+    if (text.isEmpty || _sending) return;
+    if (_sessionId.isEmpty) {
+      _say('Start or pick a session first (＋ button).');
+      return;
+    }
+    final gen = ++_sendGen;
+    final before = _lastCompletedId;
+    setState(() {
+      _sending = true;
+      _messages = [..._messages, (mine: true, text: text)];
+      _note = 'Working on your VM…';
+    });
+    _input.clear();
+    try {
+      final res = await http
+          .post(
+            _uri('/api/session/$_sessionId/prompt'),
+            headers: _headers,
+            body: jsonEncode({'text': text}),
+          )
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode < 200 || res.statusCode >= 300) {
+        throw Exception('send failed (${res.statusCode})');
+      }
+      // Poll until a NEW assistant reply completes (max ~3 minutes).
+      var done = false;
+      for (var i = 0; i < 90 && mounted && gen == _sendGen && _sending; i++) {
+        await Future<void>.delayed(const Duration(seconds: 2));
+        try {
+          done = await _loadMessages(completedAfter: before);
+        } catch (_) {
+          // Keep polling through transient errors.
+        }
+        if (done) break;
+      }
+      if (mounted && gen == _sendGen) {
+        _say(
+          done
+              ? ''
+              : 'Still working on your VM — it may take longer. '
+                  'Reopen this session in a bit to see the reply.',
+        );
+      }
+    } catch (e) {
+      _say('Send failed: $e');
+    } finally {
+      if (mounted && gen == _sendGen) setState(() => _sending = false);
+    }
+  }
+
+  Future<void> _stop() async {
+    _sendGen++;
+    if (mounted) setState(() => _sending = false);
+    if (_sessionId.isEmpty) return;
+    try {
+      await http
+          .post(_uri('/api/session/$_sessionId/interrupt'), headers: _headers)
+          .timeout(const Duration(seconds: 15));
+      widget.onStopWipe?.call();
+      _say('Stopped — session wiped.');
+      await _loadMessages();
+    } catch (e) {
+      _say('Stop failed: $e');
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final host = Uri.tryParse(widget.url)?.host ?? widget.url;
+    return Scaffold(
+      backgroundColor: _bg,
+      appBar: AppBar(
+        backgroundColor: _bg,
+        title: Text(
+          'Remote VM chat',
+          style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+        ),
+        actions: [
+          IconButton(
+            tooltip: 'New session',
+            onPressed: _loading ? null : _newSession,
+            icon: const Icon(Icons.add),
+          ),
+          IconButton(
+            tooltip: 'Refresh sessions',
+            onPressed: _loading ? null : _loadSessions,
+            icon: const Icon(Icons.refresh),
+          ),
+        ],
+      ),
+      body: Column(
+        children: [
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: Row(
+              children: [
+                const Icon(Icons.dns_outlined, size: 16, color: _accent),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    '$host · live sessions on your VM',
+                    style:
+                        const TextStyle(color: _muted, fontSize: 12.5),
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 6, 16, 0),
+            child: InputDecorator(
+              decoration: const InputDecoration(
+                labelText: 'Session',
+                hintText: 'No sessions yet — tap + to start one',
+              ),
+              child: DropdownButton<String>(
+                value: _sessions.any((s) => s.id == _sessionId)
+                    ? _sessionId
+                    : null,
+                isExpanded: true,
+                underline: const SizedBox.shrink(),
+                hint: const Text('No sessions yet — tap + to start one'),
+                items: [
+                  for (final s in _sessions)
+                    DropdownMenuItem(
+                      value: s.id,
+                      child: Text(s.title, overflow: TextOverflow.ellipsis),
+                    ),
+                ],
+                onChanged: _loading
+                    ? null
+                    : (value) {
+                        if (value != null) _selectSession(value);
+                      },
+              ),
+            ),
+          ),
+          if (_loading)
+            const Padding(
+              padding: EdgeInsets.all(16),
+              child: Center(child: CircularProgressIndicator()),
+            ),
+          Expanded(
+            child: _messages.isEmpty
+                ? const Center(
+                    child: Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Text(
+                        'No messages yet. Start a session (+), then '
+                        'type below — this chats live with OpenCode on '
+                        'your VM.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: _muted, height: 1.5),
+                      ),
+                    ),
+                  )
+                : ListView.builder(
+                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 12),
+                    itemCount: _messages.length,
+                    itemBuilder: (context, i) {
+                      final m = _messages[i];
+                      return Align(
+                        alignment:
+                            m.mine ? Alignment.centerRight : Alignment.centerLeft,
+                        child: Container(
+                          constraints: const BoxConstraints(maxWidth: 560),
+                          margin: const EdgeInsets.only(bottom: 8),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: m.mine ? _accent : _card,
+                            borderRadius: BorderRadius.circular(14),
+                            border: m.mine
+                                ? null
+                                : Border.all(color: _border),
+                          ),
+                          child: SelectableText(
+                            m.text,
+                            style: TextStyle(
+                              color: m.mine
+                                  ? const Color(0xFF03170A)
+                                  : _text,
+                              fontSize: 13.5,
+                              height: 1.45,
+                            ),
+                          ),
+                        ),
+                      );
+                    },
+                  ),
+          ),
+          if (_note.isNotEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 4),
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  _note,
+                  style: const TextStyle(color: _muted, fontSize: 12.5),
+                ),
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Expanded(
+                  child: TextField(
+                    controller: _input,
+                    minLines: 1,
+                    maxLines: 4,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: const InputDecoration(
+                      hintText: 'Message your VM session…',
+                    ),
+                    onSubmitted: (_) => _send(),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                if (_sending)
+                  IconButton(
+                    tooltip: 'Stop',
+                    onPressed: _stop,
+                    icon: const Icon(Icons.stop_circle_outlined, color: _red),
+                  ),
+                FilledButton.icon(
+                  onPressed: _sending ? null : _send,
+                  style: FilledButton.styleFrom(
+                    backgroundColor: const Color(0xFF12994A),
+                    foregroundColor: Colors.white,
+                    shape: const StadiumBorder(),
+                    textStyle: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                  icon: _sending
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2,
+                            color: Color(0xFF03170A),
+                          ),
+                        )
+                      : const Icon(Icons.send_rounded, size: 16),
+                  label: Text(_sending ? 'Working…' : 'Send'),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+
 class _ConsolePageState extends State<ConsolePage> {
   // Advanced/manual fallback only. The normal flow never shows a token field;
   // the access token lives in secure storage (Android Keystore), never in the UI.
   final _manualToken = TextEditingController();
+  String _remoteUrl = ''; // paired VM base URL (Profile > Remote OpenCode)
+  String _remoteToken = ''; // token redeemed from a one-time pair link
+  String _remoteInfo = '';
+  bool _remoteBusy = false;
   final _owner = TextEditingController(text: 'ddertmo');
   final _repo = TextEditingController(text: 'opencode-console');
   final _issue = TextEditingController(text: '1');
@@ -1841,6 +2393,8 @@ class _ConsolePageState extends State<ConsolePage> {
         : DateTime.tryParse(inboxSeenText);
     _projectType = prefs.getString('project_type') ?? 'android';
     _taskMode = prefs.getString('task_mode') ?? 'task';
+    _remoteUrl = prefs.getString('remote_url') ?? '';
+    _remoteToken = prefs.getString('remote_token') ?? '';
     if (_taskMode != 'task' && _taskMode != 'chat') _taskMode = 'task';
     _downloadedApkPath = prefs.getString('update_apk_path');
     _downloadedApkVersionCode = prefs.getInt('update_apk_version_code');
@@ -1961,6 +2515,8 @@ class _ConsolePageState extends State<ConsolePage> {
     await prefs.setBool('auto_merge', _autoMerge);
     await prefs.setString('project_type', _projectType);
     await prefs.setString('task_mode', _taskMode);
+    await prefs.setString('remote_url', _remoteUrl);
+    await prefs.setString('remote_token', _remoteToken);
   }
 
   /// Applies [profile] to the build-tracking controllers and cached values.
@@ -4640,6 +5196,8 @@ class _ConsolePageState extends State<ConsolePage> {
                 const SizedBox(height: 14),
                 _buildConnection(),
                 const SizedBox(height: 14),
+                _buildRemoteCard(),
+                const SizedBox(height: 14),
                 _buildAppLogCard(),
               ],
             ),
@@ -4904,6 +5462,16 @@ class _ConsolePageState extends State<ConsolePage> {
                 onPressed: () => _previewTaskPrompt(task),
                 icon: const Icon(Icons.description_outlined, size: 16),
                 label: const Text('Preview prepared task'),
+              ),
+            ],
+            if (!latest.isMine && parseRemotePairLink(latest.body) != null) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _remoteBusy
+                    ? null
+                    : () => _connectLiveSession(latest.body),
+                icon: const Icon(Icons.link, size: 16),
+                label: const Text('Connect live session'),
               ),
             ],
           ],
@@ -5303,6 +5871,29 @@ class _ConsolePageState extends State<ConsolePage> {
                   '${_images.length}/3 images',
                   style: const TextStyle(color: _muted, fontSize: 12),
                 ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: _busy ? null : () => _pairVm(fromInbox: false),
+                  icon: const Icon(Icons.cloud_outlined, size: 18),
+                  label: const Text('Pair VM'),
+                ),
+                if (isChat) ...[
+                  const SizedBox(width: 4),
+                  TextButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            // Sends the /stop chat command: the live
+                            // session (60-min idle) ends right away
+                            // instead of waiting for the idle wipe.
+                            setState(() => _task.text = '/stop');
+                            await _send();
+                          },
+                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                    label: const Text('Stop session'),
+                    style: TextButton.styleFrom(foregroundColor: _red),
+                  ),
+                ],
               ],
             ),
             if (isChat) _buildOutgoingPreview(isChat: true, text: _task.text),
@@ -5397,6 +5988,220 @@ class _ConsolePageState extends State<ConsolePage> {
     shape: const StadiumBorder(),
     textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
   );
+
+  /// Redeems a one-time pair link (minted by the chat workflow and
+  /// posted in a bot reply, or `opencode pair --remote --yes` on the
+  /// VM): GET /auth/connect/<code> returns a session token used as the
+  /// API password. Verifies via /api/info and saves URL+token
+  /// on-device. Returns true when paired.
+  Future<bool> _redeemRemoteLink(String linkText) async {
+    final parsed = parseRemotePairLink(linkText);
+    if (parsed == null) {
+      _showMessage(
+        'No pair link found there. Type /pair in chat to get a fresh one.',
+        error: true,
+      );
+      return false;
+    }
+    setState(() => _remoteBusy = true);
+    try {
+      final res = await http
+          .get(
+            Uri.parse('${parsed.baseUrl}/auth/connect/${parsed.code}'),
+            headers: {'Accept': 'application/json'},
+          )
+          .timeout(const Duration(seconds: 20));
+      if (res.statusCode != 200) {
+        throw Exception(
+          'pair link rejected (${res.statusCode}) — it may have expired; '
+          'type /pair in chat for a fresh one',
+        );
+      }
+      final body = jsonDecode(res.body);
+      final token = body is Map ? (body['token'] ?? '').toString() : '';
+      if (token.isEmpty) {
+        throw Exception('the VM did not return a pairing token');
+      }
+      final infoRes = await http
+          .get(
+            Uri.parse('${parsed.baseUrl}/api/info'),
+            headers: {'Authorization': remoteBasicAuthHeader(token)},
+          )
+          .timeout(const Duration(seconds: 20));
+      if (infoRes.statusCode != 200) {
+        throw Exception(
+          'paired token does not work yet (/api/info ${infoRes.statusCode})',
+        );
+      }
+      final info = jsonDecode(infoRes.body);
+      final version = info is Map ? (info['version'] ?? '').toString() : '';
+      setState(() {
+        _remoteUrl = parsed.baseUrl;
+        _remoteToken = token;
+        _remoteInfo = version.isEmpty ? '' : 'OpenCode $version';
+      });
+      await _save();
+      _showMessage('Paired with your VM.');
+      return true;
+    } catch (e) {
+      _showMessage('Remote pair failed: $e', error: true);
+      return false;
+    } finally {
+      if (mounted) setState(() => _remoteBusy = false);
+    }
+  }
+
+  /// Connects to the live workflow session whose one-time pair link was
+  /// posted in a chat reply, then opens remote chat. Stopping there
+  /// also sends /stop so the workflow wipes tunnel + session.
+  Future<void> _connectLiveSession(String sourceText) async {
+    if (!await _redeemRemoteLink(sourceText) || !mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RemoteChatPage(
+          url: _remoteUrl,
+          token: _remoteToken,
+          onStopWipe: _wipeLiveSession,
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  /// Ends the GitHub live chat session (/stop via the normal chat send
+  /// path) so the workflow wipes the tunnel and session memory.
+  /// Pair VM button (Task + Chat composer and inbox reply box): asks
+  /// the workflow for a FRESH GitHub VM session + pair link by sending
+  /// /pairvm as a chat message to the current chat. The bot reply
+  /// carries the one-time link; Connect live session opens it.
+  Future<void> _pairVm({required bool fromInbox}) async {
+    if (!mounted || _busy) return;
+    if (!_connected) {
+      _showMessage('Connect GitHub in Profile first.', error: true);
+      return;
+    }
+    if (fromInbox) {
+      setState(() {
+        _taskMode = 'chat';
+        _inboxReply.text = '/pairvm';
+      });
+      await _sendInboxReply();
+    } else {
+      setState(() {
+        _taskMode = 'chat';
+        _task.text = '/pairvm';
+      });
+      await _send();
+    }
+  }
+
+  void _wipeLiveSession() {
+    if (!mounted || !_connected || _busy) return;
+    setState(() {
+      _taskMode = 'chat';
+      _task.text = '/stop';
+    });
+    unawaited(_send());
+  }
+
+  Future<void> _unpairRemote() async {
+    setState(() {
+      _remoteUrl = '';
+      _remoteToken = '';
+      _remoteInfo = '';
+    });
+    await _save();
+    _showMessage('Unpaired from your VM.');
+  }
+
+  /// Profile card for pairing with a remote OpenCode server on the
+  /// user's rented VM (`opencode pair --remote --yes` there, paste the
+  /// one-time link here). Chat/fix then runs in live sessions on that
+  /// VM; prompts and models stay on the VM, never in this app.
+  Widget _buildRemoteCard() {
+    final paired = _remoteUrl.isNotEmpty && _remoteToken.isNotEmpty;
+    final host = paired ? (Uri.tryParse(_remoteUrl)?.host ?? _remoteUrl) : '';
+    return Card(
+      color: const Color(0xFF090B0E),
+      child: Padding(
+        padding: const EdgeInsets.all(18),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                const Icon(Icons.dns_outlined, size: 18, color: _accent),
+                const SizedBox(width: 8),
+                const Expanded(
+                  child: Text(
+                    'Remote OpenCode (your VM)',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w800),
+                  ),
+                ),
+                _statusPill(paired),
+              ],
+            ),
+            const SizedBox(height: 4),
+            const Text(
+              'Start a chat in Chat mode — the bot reply includes a '
+              'one-time pair link. Tap Connect live session in that '
+              'reply to talk live to the agents on the VM session. '
+              'Stop, or 60 min idle, wipes the session.',
+              style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+            ),
+            const SizedBox(height: 12),
+            if (paired) ...[
+              Text(
+                'Paired: $host${_remoteInfo.isEmpty ? '' : ' · $_remoteInfo'}',
+                style: const TextStyle(fontSize: 13, height: 1.4),
+              ),
+              const SizedBox(height: 12),
+              Row(
+                children: [
+                  Expanded(
+                    child: FilledButton.icon(
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => RemoteChatPage(
+                              url: _remoteUrl,
+                              token: _remoteToken,
+                              onStopWipe: _wipeLiveSession,
+                            ),
+                          ),
+                        );
+                      },
+                      style: _greenPillStyle(),
+                      icon: const Icon(Icons.cloud_outlined, size: 16),
+                      label: const Text('Open remote chat'),
+                    ),
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: OutlinedButton.icon(
+                      onPressed: _remoteBusy ? null : _unpairRemote,
+                      style: _outlinePillStyle(),
+                      icon: const Icon(Icons.link_off, size: 16),
+                      label: const Text('Unpair'),
+                    ),
+                  ),
+                ],
+              ),
+            ] else ...[
+              const Text(
+                'Not paired yet. Send any Chat message — the bot '
+                'reply will carry a 🔗 pair link (valid 5 minutes). '
+                'Or tap Pair VM in Task/Chat to get a fresh VM '
+                'link directly. Expired? Type /pair in chat.',
+                style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+
 
   /// In-app log viewer (Profile, under the GitHub connection): shows the
   /// errors captured by AppLog so crashes/failures can be copied and sent
@@ -8191,6 +8996,14 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             if (!isTask)
               _buildOutgoingPreview(isChat: true, text: _inboxReply.text),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: _busy ? null : () => _pairVm(fromInbox: true),
+                icon: const Icon(Icons.cloud_outlined, size: 18),
+                label: const Text('Pair VM'),
+              ),
+            ),
             const SizedBox(height: 12),
             FilledButton.icon(
               onPressed: _busy ? null : _sendInboxReply,
@@ -8617,6 +9430,24 @@ class _ConsolePageState extends State<ConsolePage> {
                     icon: const Icon(Icons.send_rounded, size: 16),
                     label: const Text(
                       'Send as Task',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+              ],
+              // Live-session pair link minted by the workflow: connect
+              // straight to the agents in that session (5-min, one use).
+              if (!reply.isMine && parseRemotePairLink(reply.body) != null) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _remoteBusy
+                        ? null
+                        : () => _connectLiveSession(reply.body),
+                    icon: const Icon(Icons.link, size: 16),
+                    label: const Text(
+                      'Connect live session',
                       style: TextStyle(fontSize: 12),
                     ),
                   ),
