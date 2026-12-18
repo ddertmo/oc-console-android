@@ -7,8 +7,15 @@ on:
       - '**.md'
   workflow_dispatch:
 
+# contents: write lets CI publish the rolling apk-latest release itself
+# (GH_TOKEN) — no manual upload step anywhere.
 permissions:
-  contents: read
+  contents: write
+
+# Serialize publishes so two quick merges can't race the release assets.
+concurrency:
+  group: build-apk-publish
+  cancel-in-progress: false
 
 jobs:
   apk:
@@ -17,6 +24,8 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
@@ -27,12 +36,40 @@ jobs:
         with:
           channel: stable
           cache: true
+      # Stable release signing from repo secrets (KEYSTORE_BASE64 =
+      # base64 of the .p12, passwords/alias). Guarded: when the secrets
+      # are absent the build falls back to debug signing (test builds
+      # only) and the publish step below is skipped, so a debug APK can
+      # never overwrite the properly signed release. One-time setup:
+      # add the four KEYSTORE_*/KEY_* secrets from the local backup.
+      - name: Set up release signing (when secrets exist)
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ]; then
+            echo "::warning::KEYSTORE_BASE64 secret not set on this repo — debug signing fallback; release publish will be SKIPPED. Add KEYSTORE_BASE64/KEYSTORE_PASSWORD/KEY_ALIAS/KEY_PASSWORD secrets ( Settings > Secrets and variables > Actions ) from the local keystore backup to enable full auto-publish."
+            exit 0
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/oc-release.p12"
+          cat > android/keystore.properties <<EOF
+          storeFile=$RUNNER_TEMP/oc-release.p12
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+          echo "Release signing configured."
       - name: Install dependencies
         run: flutter pub get
       - name: Test
         run: flutter test
+      # version_code = 102000 + run_number: monotonic and always above
+      # the last manually published code (102069), which is what the
+      # in-app updater compares against.
       - name: Build arm64 APK
-        run: flutter build apk --release --split-per-abi
+        run: flutter build apk --release --split-per-abi --build-number=${{ github.run_number + 102000 }}
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
@@ -40,3 +77,41 @@ jobs:
           path: build/app/outputs/flutter-apk/app-arm64-v8a-release.apk
           if-no-files-found: error
           retention-days: 14
+      # Fully automatic publish: replaces OC-Console.apk (+ .sha256 and
+      # version.json per the updater contract in AGENTS.md) on the
+      # rolling apk-latest release. Skipped for debug-signed builds.
+      - name: Publish to apk-latest release
+        if: hashFiles('android/keystore.properties') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk OC-Console.apk
+          SHA=$(sha256sum OC-Console.apk | awk '{print $1}')
+          printf '%s  %s\n' "$SHA" "OC-Console.apk" > OC-Console.apk.sha256
+          SIZE=$(stat -c%s OC-Console.apk)
+          VCODE=${{ github.run_number + 102000 }}
+          VNAME=$(grep '^version:' pubspec.yaml | sed -E 's/.*:[[:space:]]*([^+[:space:]]+).*/\1/')
+          HEAD_SHA=$(git rev-parse HEAD)
+          PREV_SHA=""
+          mkdir -p prev-release
+          if gh release download apk-latest --repo "$GITHUB_REPOSITORY" --pattern version.json --dir prev-release --clobber >/dev/null 2>&1; then
+            PREV_SHA=$(python3 -c "import json;print(json.load(open('prev-release/version.json')).get('last_sha',''))" || true)
+          fi
+          if [ -n "$PREV_SHA" ] && git cat-file -e "$PREV_SHA^{commit}" 2>/dev/null && [ "$PREV_SHA" != "$HEAD_SHA" ]; then
+            CHANGES=$(git log --format=%s "$PREV_SHA..HEAD" | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
+          else
+            CHANGES=$(git log -1 --format=%s | python3 -c "import sys,json;print(json.dumps([l.strip() for l in sys.stdin if l.strip()]))")
+          fi
+          PUB=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          python3 -c "
+          import json,sys
+          doc={'version_name':sys.argv[1],'version_code':int(sys.argv[2]),'apk':'OC-Console.apk','abi':'arm64-v8a','sha256':sys.argv[3],'size':int(sys.argv[4]),'published_at':sys.argv[5],'changes':json.loads(sys.argv[6]),'last_sha':sys.argv[7]}
+          open('version.json','w').write(json.dumps(doc))
+          " "$VNAME" "$VCODE" "$SHA" "$SIZE" "$PUB" "$CHANGES" "$HEAD_SHA"
+          cat version.json
+          if ! gh release view apk-latest --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create apk-latest --repo "$GITHUB_REPOSITORY" --title "OC Console (latest)" --notes "Rolling latest build, auto-published by CI."
+          fi
+          gh release upload apk-latest OC-Console.apk OC-Console.apk.sha256 version.json --clobber --repo "$GITHUB_REPOSITORY"
+          echo "Published OC-Console.apk (version_code $VCODE) to apk-latest."
