@@ -5871,8 +5871,14 @@ class _ConsolePageState extends State<ConsolePage> {
                   '${_images.length}/3 images',
                   style: const TextStyle(color: _muted, fontSize: 12),
                 ),
+                const Spacer(),
+                TextButton.icon(
+                  onPressed: _busy ? null : () => _pairVm(fromInbox: false),
+                  icon: const Icon(Icons.cloud_outlined, size: 18),
+                  label: const Text('Pair VM'),
+                ),
                 if (isChat) ...[
-                  const Spacer(),
+                  const SizedBox(width: 4),
                   TextButton.icon(
                     onPressed: _busy
                         ? null
@@ -6064,6 +6070,31 @@ class _ConsolePageState extends State<ConsolePage> {
 
   /// Ends the GitHub live chat session (/stop via the normal chat send
   /// path) so the workflow wipes the tunnel and session memory.
+  /// Pair VM button (Task + Chat composer and inbox reply box): asks
+  /// the workflow for a FRESH GitHub VM session + pair link by sending
+  /// /pairvm as a chat message to the current chat. The bot reply
+  /// carries the one-time link; Connect live session opens it.
+  Future<void> _pairVm({required bool fromInbox}) async {
+    if (!mounted || _busy) return;
+    if (!_connected) {
+      _showMessage('Connect GitHub in Profile first.', error: true);
+      return;
+    }
+    if (fromInbox) {
+      setState(() {
+        _taskMode = 'chat';
+        _inboxReply.text = '/pairvm';
+      });
+      await _sendInboxReply();
+    } else {
+      setState(() {
+        _taskMode = 'chat';
+        _task.text = '/pairvm';
+      });
+      await _send();
+    }
+  }
+
   void _wipeLiveSession() {
     if (!mounted || !_connected || _busy) return;
     setState(() {
@@ -6160,8 +6191,8 @@ class _ConsolePageState extends State<ConsolePage> {
               const Text(
                 'Not paired yet. Send any Chat message — the bot '
                 'reply will carry a 🔗 pair link (valid 5 minutes). '
-                'Tap Connect live session on that reply. Expired? '
-                'Type /pair in chat for a fresh link.',
+                'Or tap Pair VM in Task/Chat to get a fresh VM '
+                'link directly. Expired? Type /pair in chat.',
                 style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
               ),
             ],
@@ -8965,6 +8996,14 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             if (!isTask)
               _buildOutgoingPreview(isChat: true, text: _inboxReply.text),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: TextButton.icon(
+                onPressed: _busy ? null : () => _pairVm(fromInbox: true),
+                icon: const Icon(Icons.cloud_outlined, size: 18),
+                label: const Text('Pair VM'),
+              ),
+            ),
             const SizedBox(height: 12),
             FilledButton.icon(
               onPressed: _busy ? null : _sendInboxReply,
