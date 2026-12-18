@@ -5303,6 +5303,23 @@ class _ConsolePageState extends State<ConsolePage> {
                   '${_images.length}/3 images',
                   style: const TextStyle(color: _muted, fontSize: 12),
                 ),
+                if (isChat) ...[
+                  const Spacer(),
+                  TextButton.icon(
+                    onPressed: _busy
+                        ? null
+                        : () async {
+                            // Sends the /stop chat command: the live
+                            // session (60-min idle) ends right away
+                            // instead of waiting for the idle wipe.
+                            setState(() => _task.text = '/stop');
+                            await _send();
+                          },
+                    icon: const Icon(Icons.stop_circle_outlined, size: 18),
+                    label: const Text('Stop session'),
+                    style: TextButton.styleFrom(foregroundColor: _red),
+                  ),
+                ],
               ],
             ),
             if (isChat) _buildOutgoingPreview(isChat: true, text: _task.text),
