@@ -1666,10 +1666,19 @@ class ConsolePage extends StatefulWidget {
 /// its memory in that session until the VM/server wipes it; prompts
 /// and models never leave the VM. GitHub task/chat flows are untouched.
 class RemoteChatPage extends StatefulWidget {
-  const RemoteChatPage({super.key, required this.url, required this.token});
+  const RemoteChatPage({
+    super.key,
+    required this.url,
+    required this.token,
+    this.onStopWipe,
+  });
 
   final String url;
   final String token;
+
+  /// Called on Stop so the owner can also end the GitHub chat session
+  /// (/stop), which wipes the tunnel + session on the workflow VM.
+  final VoidCallback? onStopWipe;
 
   @override
   State<RemoteChatPage> createState() => _RemoteChatPageState();
@@ -1856,7 +1865,8 @@ class _RemoteChatPageState extends State<RemoteChatPage> {
       await http
           .post(_uri('/api/session/$_sessionId/interrupt'), headers: _headers)
           .timeout(const Duration(seconds: 15));
-      _say('Stopped.');
+      widget.onStopWipe?.call();
+      _say('Stopped — session wiped.');
       await _loadMessages();
     } catch (e) {
       _say('Stop failed: $e');
@@ -2060,7 +2070,6 @@ class _ConsolePageState extends State<ConsolePage> {
   // Advanced/manual fallback only. The normal flow never shows a token field;
   // the access token lives in secure storage (Android Keystore), never in the UI.
   final _manualToken = TextEditingController();
-  final _remotePairLink = TextEditingController();
   String _remoteUrl = ''; // paired VM base URL (Profile > Remote OpenCode)
   String _remoteToken = ''; // token redeemed from a one-time pair link
   String _remoteInfo = '';
@@ -2334,7 +2343,6 @@ class _ConsolePageState extends State<ConsolePage> {
   void dispose() {
     _timer?.cancel();
     _manualToken.dispose();
-    _remotePairLink.dispose();
     _owner.dispose();
     _repo.dispose();
     _issue.dispose();
@@ -5456,6 +5464,16 @@ class _ConsolePageState extends State<ConsolePage> {
                 label: const Text('Preview prepared task'),
               ),
             ],
+            if (!latest.isMine && parseRemotePairLink(latest.body) != null) ...[
+              const SizedBox(height: 10),
+              OutlinedButton.icon(
+                onPressed: _remoteBusy
+                    ? null
+                    : () => _connectLiveSession(latest.body),
+                icon: const Icon(Icons.link, size: 16),
+                label: const Text('Connect live session'),
+              ),
+            ],
           ],
         ),
       ),
@@ -5965,21 +5983,19 @@ class _ConsolePageState extends State<ConsolePage> {
     textStyle: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600),
   );
 
-  /// Pairs this phone with a remote OpenCode server (the user's rented
-  /// VM) by redeeming a one-time link printed by
-  /// `opencode pair --remote --yes`. The link expires in 5 minutes and
-  /// works once; redeeming it returns a session token used as the API
-  /// password (see [parseRemotePairLink]).
-  Future<void> _connectRemote() async {
-    final parsed = parseRemotePairLink(_remotePairLink.text);
+  /// Redeems a one-time pair link (minted by the chat workflow and
+  /// posted in a bot reply, or `opencode pair --remote --yes` on the
+  /// VM): GET /auth/connect/<code> returns a session token used as the
+  /// API password. Verifies via /api/info and saves URL+token
+  /// on-device. Returns true when paired.
+  Future<bool> _redeemRemoteLink(String linkText) async {
+    final parsed = parseRemotePairLink(linkText);
     if (parsed == null) {
       _showMessage(
-        'Paste a fresh pair link from your VM (run: opencode pair '
-        '--remote --yes). The link expires in 5 minutes — paste it '
-        'right away, and only in this app, never in chat.',
+        'No pair link found there. Type /pair in chat to get a fresh one.',
         error: true,
       );
-      return;
+      return false;
     }
     setState(() => _remoteBusy = true);
     try {
@@ -5992,7 +6008,7 @@ class _ConsolePageState extends State<ConsolePage> {
       if (res.statusCode != 200) {
         throw Exception(
           'pair link rejected (${res.statusCode}) — it may have expired; '
-          'run opencode pair --remote --yes on the VM again',
+          'type /pair in chat for a fresh one',
         );
       }
       final body = jsonDecode(res.body);
@@ -6017,15 +6033,44 @@ class _ConsolePageState extends State<ConsolePage> {
         _remoteUrl = parsed.baseUrl;
         _remoteToken = token;
         _remoteInfo = version.isEmpty ? '' : 'OpenCode $version';
-        _remotePairLink.clear();
       });
       await _save();
       _showMessage('Paired with your VM.');
+      return true;
     } catch (e) {
       _showMessage('Remote pair failed: $e', error: true);
+      return false;
     } finally {
       if (mounted) setState(() => _remoteBusy = false);
     }
+  }
+
+  /// Connects to the live workflow session whose one-time pair link was
+  /// posted in a chat reply, then opens remote chat. Stopping there
+  /// also sends /stop so the workflow wipes tunnel + session.
+  Future<void> _connectLiveSession(String sourceText) async {
+    if (!await _redeemRemoteLink(sourceText) || !mounted) return;
+    await Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => RemoteChatPage(
+          url: _remoteUrl,
+          token: _remoteToken,
+          onStopWipe: _wipeLiveSession,
+        ),
+      ),
+    );
+    if (mounted) setState(() {});
+  }
+
+  /// Ends the GitHub live chat session (/stop via the normal chat send
+  /// path) so the workflow wipes the tunnel and session memory.
+  void _wipeLiveSession() {
+    if (!mounted || !_connected || _busy) return;
+    setState(() {
+      _taskMode = 'chat';
+      _task.text = '/stop';
+    });
+    unawaited(_send());
   }
 
   Future<void> _unpairRemote() async {
@@ -6033,7 +6078,6 @@ class _ConsolePageState extends State<ConsolePage> {
       _remoteUrl = '';
       _remoteToken = '';
       _remoteInfo = '';
-      _remotePairLink.clear();
     });
     await _save();
     _showMessage('Unpaired from your VM.');
@@ -6068,10 +6112,10 @@ class _ConsolePageState extends State<ConsolePage> {
             ),
             const SizedBox(height: 4),
             const Text(
-              'On your rented VM run: opencode pair --remote --yes\n'
-              'Then paste the link it prints below within 5 minutes. '
-              'Chat/fix then runs in live sessions on your VM — the '
-              'prompts and models stay there, never in this app.',
+              'Start a chat in Chat mode — the bot reply includes a '
+              'one-time pair link. Tap Connect live session in that '
+              'reply to talk live to the agents on the VM session. '
+              'Stop, or 60 min idle, wipes the session.',
               style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
             ),
             const SizedBox(height: 12),
@@ -6091,6 +6135,7 @@ class _ConsolePageState extends State<ConsolePage> {
                             builder: (_) => RemoteChatPage(
                               url: _remoteUrl,
                               token: _remoteToken,
+                              onStopWipe: _wipeLiveSession,
                             ),
                           ),
                         );
@@ -6112,32 +6157,12 @@ class _ConsolePageState extends State<ConsolePage> {
                 ],
               ),
             ] else ...[
-              TextField(
-                controller: _remotePairLink,
-                minLines: 2,
-                maxLines: 3,
-                autocorrect: false,
-                enableSuggestions: false,
-                decoration: const InputDecoration(
-                  labelText: 'Pair link',
-                  hintText: 'https://…/auth/connect/…',
-                ),
-              ),
-              const SizedBox(height: 12),
-              FilledButton.icon(
-                onPressed: _remoteBusy ? null : _connectRemote,
-                style: _greenPillStyle(),
-                icon: _remoteBusy
-                    ? const SizedBox(
-                        width: 19,
-                        height: 19,
-                        child: CircularProgressIndicator(
-                          strokeWidth: 2.2,
-                          color: Colors.white,
-                        ),
-                      )
-                    : const Icon(Icons.link, size: 16),
-                label: Text(_remoteBusy ? 'Pairing…' : 'Pair with VM'),
+              const Text(
+                'Not paired yet. Send any Chat message — the bot '
+                'reply will carry a 🔗 pair link (valid 5 minutes). '
+                'Tap Connect live session on that reply. Expired? '
+                'Type /pair in chat for a fresh link.',
+                style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
               ),
             ],
           ],
@@ -9366,6 +9391,24 @@ class _ConsolePageState extends State<ConsolePage> {
                     icon: const Icon(Icons.send_rounded, size: 16),
                     label: const Text(
                       'Send as Task',
+                      style: TextStyle(fontSize: 12),
+                    ),
+                  ),
+                ),
+              ],
+              // Live-session pair link minted by the workflow: connect
+              // straight to the agents in that session (5-min, one use).
+              if (!reply.isMine && parseRemotePairLink(reply.body) != null) ...[
+                const SizedBox(height: 4),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _remoteBusy
+                        ? null
+                        : () => _connectLiveSession(reply.body),
+                    icon: const Icon(Icons.link, size: 16),
+                    label: const Text(
+                      'Connect live session',
                       style: TextStyle(fontSize: 12),
                     ),
                   ),
