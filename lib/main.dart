@@ -5466,12 +5466,23 @@ class _ConsolePageState extends State<ConsolePage> {
             ],
             if (!latest.isMine && parseRemotePairLink(latest.body) != null) ...[
               const SizedBox(height: 10),
-              OutlinedButton.icon(
-                onPressed: _remoteBusy
-                    ? null
-                    : () => _connectLiveSession(latest.body),
-                icon: const Icon(Icons.link, size: 16),
-                label: const Text('Connect live session'),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  OutlinedButton.icon(
+                    onPressed: _remoteBusy
+                        ? null
+                        : () => _connectLiveSession(latest.body),
+                    icon: const Icon(Icons.link, size: 16),
+                    label: const Text('Connect live session'),
+                  ),
+                  OutlinedButton.icon(
+                    onPressed: () => _copyPairLink(latest.body),
+                    icon: const Icon(Icons.copy, size: 16),
+                    label: const Text('Copy pair link'),
+                  ),
+                ],
               ),
             ],
           ],
@@ -6093,6 +6104,18 @@ class _ConsolePageState extends State<ConsolePage> {
       });
       await _send();
     }
+  }
+
+  /// Copies just the pair link from a bot reply so it can be pasted
+  /// into the official OpenCode app's server field (instead of this
+  /// app's own remote chat or a browser). One-time, 5-minute link.
+  Future<void> _copyPairLink(String sourceText) async {
+    final parsed = parseRemotePairLink(sourceText);
+    if (parsed == null) return;
+    await Clipboard.setData(
+      ClipboardData(text: '${parsed.baseUrl}/auth/connect/${parsed.code}'),
+    );
+    _showMessage('Pair link copied — paste it in your OpenCode app.');
   }
 
   void _wipeLiveSession() {
@@ -9436,21 +9459,33 @@ class _ConsolePageState extends State<ConsolePage> {
                 ),
               ],
               // Live-session pair link minted by the workflow: connect
-              // straight to the agents in that session (5-min, one use).
+              // straight to the agents in that session (5-min, one
+              // use), or copy just the link for the OpenCode app.
               if (!reply.isMine && parseRemotePairLink(reply.body) != null) ...[
                 const SizedBox(height: 4),
-                Align(
-                  alignment: Alignment.centerLeft,
-                  child: FilledButton.tonalIcon(
-                    onPressed: _remoteBusy
-                        ? null
-                        : () => _connectLiveSession(reply.body),
-                    icon: const Icon(Icons.link, size: 16),
-                    label: const Text(
-                      'Connect live session',
-                      style: TextStyle(fontSize: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    FilledButton.tonalIcon(
+                      onPressed: _remoteBusy
+                          ? null
+                          : () => _connectLiveSession(reply.body),
+                      icon: const Icon(Icons.link, size: 16),
+                      label: const Text(
+                        'Connect live session',
+                        style: TextStyle(fontSize: 12),
+                      ),
                     ),
-                  ),
+                    FilledButton.tonalIcon(
+                      onPressed: () => _copyPairLink(reply.body),
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text(
+                        'Copy pair link',
+                        style: TextStyle(fontSize: 12),
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ],
