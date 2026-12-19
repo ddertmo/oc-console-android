@@ -158,4 +158,35 @@ void main() {
       expect(remoteCompletedAssistantId(null), '');
     });
   });
+
+  group('newPairLinkReplyBody', () {
+    ({bool isMine, String body, String key}) botReply(String body, String key) =>
+        (isMine: false, body: body, key: key);
+
+    test('finds the new bot link, skipping old links and mine', () {
+      final replies = [
+        botReply('old https://h.example/auth/connect/oldcode1', 'id:1'),
+        (isMine: true, body: 'mine https://h.example/auth/connect/minecode', key: 'id:2'),
+        botReply('new https://h2.example/auth/connect/newcode2', 'id:3'),
+      ];
+      expect(
+        newPairLinkReplyBody(replies, {'id:1'}),
+        contains('newcode2'),
+      );
+    });
+
+    test('null when only previously-seen links exist', () {
+      final replies = [
+        botReply('https://h.example/auth/connect/oldcode1', 'id:1'),
+      ];
+      expect(newPairLinkReplyBody(replies, {'id:1'}), isNull);
+    });
+
+    test('null when only my own message contains a link', () {
+      final replies = [
+        (isMine: true, body: 'https://h.example/auth/connect/x', key: 'id:9'),
+      ];
+      expect(newPairLinkReplyBody(replies, {}), isNull);
+    });
+  });
 }
