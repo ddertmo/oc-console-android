@@ -404,6 +404,20 @@ String _trimTrailingSlash(String url) {
   );
 }
 
+/// First reply body (iterable is newest-first) from the bot carrying
+/// a pair link whose [key] is not in [beforeKeys]. Used by the Pair VM
+/// progress flow to spot the fresh link reply. Pure (unit-testable).
+String? newPairLinkReplyBody(
+  Iterable<({bool isMine, String body, String key})> replies,
+  Set<String> beforeKeys,
+) {
+  for (final r in replies) {
+    if (r.isMine || beforeKeys.contains(r.key)) continue;
+    if (parseRemotePairLink(r.body) != null) return r.body;
+  }
+  return null;
+}
+
 /// Basic-auth header for the OpenCode v2 API: user `opencode`, password is
 /// the server password or the token redeemed from a pairing code.
 String remoteBasicAuthHeader(String token) =>
@@ -6091,6 +6105,13 @@ class _ConsolePageState extends State<ConsolePage> {
       _showMessage('Connect GitHub in Profile first.', error: true);
       return;
     }
+    // Remember which pair-link replies already exist so the progress
+    // sheet waits for the NEW one from this tap (fresh VM, fresh link).
+    final beforeKeys = <String>{
+      for (final r in _replies)
+        if (!r.isMine && parseRemotePairLink(r.body) != null)
+          replySelectionKey(r.id, r.url),
+    };
     if (fromInbox) {
       setState(() {
         _taskMode = 'chat';
@@ -6104,6 +6125,134 @@ class _ConsolePageState extends State<ConsolePage> {
       });
       await _send();
     }
+    if (!mounted) return;
+    await _showPairVmProgress(beforeKeys);
+  }
+
+  /// Progress sheet for Pair VM: shows the fresh VM starting, polls
+  /// the chat for the bot's new pair-link reply, then offers Connect /
+  /// Copy right here. Times out after ~3 minutes.
+  Future<void> _showPairVmProgress(Set<String> beforeKeys) async {
+    if (!mounted) return;
+    var foundBody = '';
+    var closed = false;
+    StateSetter? sheetSet;
+    final sheet = showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      backgroundColor: const Color(0xFF0E1319),
+      builder: (sheetCtx) => StatefulBuilder(
+        builder: (ctx, setSheet) {
+          sheetSet = setSheet;
+          final hasLink = foundBody.isNotEmpty;
+          return SafeArea(
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Row(
+                    children: [
+                      const Icon(Icons.cloud_outlined, size: 20, color: _accent),
+                      const SizedBox(width: 8),
+                      const Expanded(
+                        child: Text(
+                          'Pair VM — fresh GitHub VM',
+                          style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
+                        ),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                  if (hasLink) ...[
+                    const Text(
+                      'Your fresh VM session is ready. Connect now '
+                      '(link works for 5 minutes, one use).',
+                      style: TextStyle(color: _muted, fontSize: 12.5, height: 1.45),
+                    ),
+                    const SizedBox(height: 14),
+                    FilledButton.icon(
+                      onPressed: _remoteBusy
+                          ? null
+                          : () {
+                              Navigator.of(ctx).pop();
+                              _connectLiveSession(foundBody);
+                            },
+                      style: _greenPillStyle(),
+                      icon: const Icon(Icons.link, size: 16),
+                      label: const Text('Connect live session'),
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton.icon(
+                      onPressed: () async {
+                        await _copyPairLink(foundBody);
+                        if (ctx.mounted) Navigator.of(ctx).pop();
+                      },
+                      style: _outlinePillStyle(),
+                      icon: const Icon(Icons.copy, size: 16),
+                      label: const Text('Copy pair link (for OpenCode app)'),
+                    ),
+                  ] else ...[
+                    const Row(
+                      children: [
+                        SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(
+                            strokeWidth: 2.2,
+                            color: _accent,
+                          ),
+                        ),
+                        SizedBox(width: 12),
+                        Expanded(
+                          child: Text(
+                            'Starting your fresh VM on GitHub…\n'
+                            'Waiting for the bot’s pair link (usually 1–2 minutes).',
+                            style: TextStyle(color: _muted, fontSize: 13, height: 1.45),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                  const SizedBox(height: 14),
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: const Text('Cancel'),
+                  ),
+                ],
+              ),
+            ),
+          );
+        },
+      ),
+    );
+    sheet.then((_) => closed = true);
+    for (var i = 0; i < 36 && !closed && foundBody.isEmpty; i++) {
+      await Future<void>.delayed(const Duration(seconds: 5));
+      if (closed || !mounted) return;
+      await _refreshReplies();
+      if (closed || !mounted) return;
+      final body = newPairLinkReplyBody(
+        _replies.map(
+          (r) => (
+            isMine: r.isMine,
+            body: r.body,
+            key: replySelectionKey(r.id, r.url),
+          ),
+        ),
+        beforeKeys,
+      );
+      if (body != null) {
+        foundBody = body;
+        sheetSet?.call(() {});
+      }
+    }
+    if (!closed && foundBody.isEmpty && mounted) {
+      if (Navigator.of(context).canPop()) Navigator.of(context).pop();
+      _showMessage('No pair link yet — tap Pair VM again in a minute.', error: true);
+    }
+    await sheet;
   }
 
   /// Copies just the pair link from a bot reply so it can be pasted
